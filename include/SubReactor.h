@@ -7,6 +7,7 @@
 #include "ServerLogger.h"
 #include "ServerMetrics.h"
 #include "StaticFileCache.h"
+#include "FileStore.h"
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -20,7 +21,8 @@ public:
                const ServerConfig& config,
                std::shared_ptr<ServerMetrics> metrics,
                std::shared_ptr<ServerLogger> logger,
-               std::shared_ptr<StaticFileCache> fileCache);
+               std::shared_ptr<StaticFileCache> fileCache,
+               std::shared_ptr<FileStore> fileStore);
     ~SubReactor();
 
     SubReactor(const SubReactor&) = delete;
@@ -42,6 +44,7 @@ private:
     std::shared_ptr<ServerMetrics> metrics_;
     std::shared_ptr<ServerLogger> logger_;
     std::shared_ptr<StaticFileCache> fileCache_;
+    std::shared_ptr<FileStore> fileStore_;
     Epoll epoll_;
     IdleTimerManager timerManager_;
     int wakeFd_;

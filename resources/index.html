@@ -1,163 +1,204 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>HighPerfWebServer_Plus</title>
-    <style>
-        :root {
-            --bg: #f6efe4;
-            --panel: rgba(255, 252, 247, 0.85);
-            --text: #1e1b18;
-            --muted: #665e55;
-            --accent: #c44f2f;
-            --accent-dark: #8f341d;
-            --line: rgba(30, 27, 24, 0.12);
-            --shadow: 0 18px 50px rgba(87, 54, 33, 0.16);
-        }
-
-        * { box-sizing: border-box; }
-
-        body {
-            margin: 0;
-            min-height: 100vh;
-            font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-            color: var(--text);
-            background:
-                radial-gradient(circle at top left, rgba(196, 79, 47, 0.18), transparent 30%),
-                radial-gradient(circle at right center, rgba(255, 200, 120, 0.22), transparent 28%),
-                linear-gradient(135deg, #efe4d4 0%, var(--bg) 45%, #f9f3ea 100%);
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            padding: 32px 20px;
-        }
-
-        .card {
-            width: min(960px, 100%);
-            background: var(--panel);
-            backdrop-filter: blur(12px);
-            border: 1px solid var(--line);
-            border-radius: 28px;
-            padding: 40px;
-            box-shadow: var(--shadow);
-        }
-
-        .eyebrow {
-            display: inline-block;
-            padding: 8px 14px;
-            border-radius: 999px;
-            background: rgba(196, 79, 47, 0.12);
-            color: var(--accent-dark);
-            font-size: 13px;
-            font-weight: 700;
-            letter-spacing: 0.08em;
-            text-transform: uppercase;
-        }
-
-        h1 {
-            margin: 18px 0 12px;
-            font-size: clamp(36px, 7vw, 72px);
-            line-height: 0.95;
-            letter-spacing: -0.04em;
-        }
-
-        .lead {
-            max-width: 760px;
-            font-size: 18px;
-            line-height: 1.8;
-            color: var(--muted);
-        }
-
-        .grid {
-            margin-top: 30px;
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-            gap: 16px;
-        }
-
-        .item {
-            padding: 20px;
-            border-radius: 20px;
-            background: rgba(255, 255, 255, 0.7);
-            border: 1px solid var(--line);
-        }
-
-        .item h2 {
-            margin: 0 0 10px;
-            font-size: 18px;
-        }
-
-        .item p {
-            margin: 0;
-            color: var(--muted);
-            line-height: 1.7;
-        }
-
-        .links {
-            margin-top: 28px;
-            display: flex;
-            flex-wrap: wrap;
-            gap: 12px;
-        }
-
-        .links a {
-            text-decoration: none;
-            color: white;
-            background: linear-gradient(135deg, var(--accent), var(--accent-dark));
-            padding: 12px 18px;
-            border-radius: 14px;
-            font-weight: 700;
-            box-shadow: 0 10px 24px rgba(196, 79, 47, 0.25);
-        }
-
-        .footnote {
-            margin-top: 26px;
-            padding-top: 20px;
-            border-top: 1px solid var(--line);
-            color: var(--muted);
-            line-height: 1.8;
-        }
-    </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LanShare 局域网快传</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--ink:#1c1d21;--mute:#6b6f78;--line:#e3e5ea;--acc:#2563eb;--acc2:#e8efff;--ok:#16803c;--bad:#c0392b}
+@media (prefers-color-scheme:dark){:root{--bg:#141518;--card:#1d1f23;--ink:#e8e9ec;--mute:#9aa0aa;--line:#2e3138;--acc:#6ea0ff;--acc2:#1f2a40;--ok:#4cc27a;--bad:#ff7b6b}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+.wrap{max-width:860px;margin:0 auto;padding:16px}
+h1{font-size:20px;margin:6px 0 14px;display:flex;align-items:center;gap:10px}
+h1 small{font-size:13px;color:var(--mute);font-weight:400}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:14px}
+.drop{border:2px dashed var(--line);border-radius:12px;padding:28px 12px;text-align:center;cursor:pointer;transition:.15s}
+.drop.over{border-color:var(--acc);background:var(--acc2)}
+.drop b{display:block;font-size:16px;margin-bottom:4px}
+.drop span{color:var(--mute);font-size:13px}
+button,.btn{border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:8px;padding:6px 12px;font:inherit;cursor:pointer;text-decoration:none;display:inline-block}
+button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+button:disabled{opacity:.5;cursor:default}
+textarea,input[type=password],input[type=text]{width:100%;border:1px solid var(--line);border-radius:8px;padding:8px;font:inherit;background:var(--bg);color:var(--ink)}
+textarea{min-height:70px;resize:vertical}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.job{margin-top:10px;font-size:13px}
+.bar{height:6px;background:var(--line);border-radius:3px;overflow:hidden;margin-top:4px}
+.bar i{display:block;height:100%;width:0;background:var(--acc);transition:width .2s}
+.job.done .bar i{background:var(--ok)}.job.fail{color:var(--bad)}
+table{width:100%;border-collapse:collapse}
+td{padding:9px 6px;border-top:1px solid var(--line);vertical-align:middle}
+td.name{word-break:break-all}
+td.name a{color:var(--ink);text-decoration:none}
+td.name a:hover{color:var(--acc)}
+td.meta{color:var(--mute);font-size:13px;white-space:nowrap}
+td.ops{white-space:nowrap;text-align:right}
+td.ops .btn,td.ops button{padding:4px 9px;font-size:13px}
+.empty{color:var(--mute);text-align:center;padding:24px 0}
+.hint{color:var(--mute);font-size:13px}
+.err{color:var(--bad);font-size:13px}
+@media (max-width:560px){td.meta.time{display:none}}
+</style>
 </head>
 <body>
-    <main class="card">
-        <span class="eyebrow">C++17 / Epoll / ThreadPool / sendfile</span>
-        <h1>HighPerfWebServer_Plus</h1>
-        <p class="lead">
-            一个基于 HighPerfWebServer 二次升级的高并发服务器 Plus 版。
-            它保留了 Epoll ET + One Shot + ThreadPool + sendfile 的高性能内核，
-            并进一步补齐了服务配置、运行指标、健康检查和工程化展示能力。
-        </p>
+<div class="wrap">
+  <h1>📡 LanShare <small>同一个 WiFi 下，浏览器打开就能互传文件</small></h1>
 
-        <section class="grid">
-            <article class="item">
-                <h2>事件驱动</h2>
-                <p>基于 Epoll 边沿触发模型，避免重复通知，适合高并发连接场景。</p>
-            </article>
-            <article class="item">
-                <h2>并发安全</h2>
-                <p>使用 EPOLLONESHOT 保证同一连接不会被多个 worker 同时处理。</p>
-            </article>
-            <article class="item">
-                <h2>高效发送</h2>
-                <p>静态文件采用 sendfile 发送，减少用户态和内核态之间的数据拷贝。</p>
-            </article>
-            <article class="item">
-                <h2>可观测性</h2>
-                <p>内置 metrics 与 healthz，便于压测展示、运行状态观察和问题定位。</p>
-            </article>
-        </section>
+  <div class="card" id="tokenCard" hidden>
+    <b>需要口令</b>
+    <p class="hint">服务器设置了访问口令（启动时用 --token 指定）。输入一次，这个浏览器会记住。</p>
+    <div class="row"><input type="password" id="tokenInput" placeholder="口令" style="flex:1"><button class="primary" id="tokenBtn">确定</button></div>
+    <div class="err" id="tokenErr"></div>
+  </div>
 
-        <div class="links">
-            <a href="/metrics">查看 /metrics</a>
-            <a href="/healthz">查看 /healthz</a>
-        </div>
+  <div id="main" hidden>
+    <div class="card">
+      <div class="drop" id="drop"><b>点这里选文件，或把文件拖进来</b><span id="limit">可以一次选多个</span></div>
+      <input type="file" id="picker" multiple hidden>
+      <div id="jobs"></div>
+    </div>
 
-        <p class="footnote">
-            推荐你在面试中从 ET 读写循环、One Shot 设计、sendfile 传输路径、
-            fd 复用 ABA 风险以及指标接口这几块展开讲。
-        </p>
-    </main>
+    <div class="card">
+      <div class="row" style="justify-content:space-between"><b>发一段文字</b><span class="hint">链接、验证码、备忘……存成 .txt</span></div>
+      <textarea id="text" placeholder="粘贴或输入文字"></textarea>
+      <div class="row" style="margin-top:8px"><button class="primary" id="sendText">发送</button><span class="hint" id="textMsg"></span></div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between"><b>共享的文件</b><span class="hint" id="free"></span></div>
+      <table><tbody id="list"></tbody></table>
+      <div class="empty" id="empty" hidden>还没有文件。在上面选一个试试。</div>
+    </div>
+  </div>
+</div>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var token = '';
+  try { token = localStorage.getItem('lanshare_token') || ''; } catch (e) {}
+  if (token) document.cookie = 'lanshare_token=' + encodeURIComponent(token) + '; path=/; max-age=31536000; SameSite=Lax';
+  var maxUpload = 0;
+
+  function fmtSize(n) {
+    var u = ['B', 'KB', 'MB', 'GB', 'TB'], i = 0;
+    while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+    return (i ? n.toFixed(n < 10 ? 1 : 0) : n) + ' ' + u[i];
+  }
+  function fmtTime(t) {
+    var d = new Date(t * 1000), p = function (x) { return (x < 10 ? '0' : '') + x; };
+    return (d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+  function api(method, url, cb) {
+    var x = new XMLHttpRequest();
+    x.open(method, url);
+    if (token) x.setRequestHeader('X-Token', token);
+    x.onload = function () { var j = null; try { j = JSON.parse(x.responseText); } catch (e) {} cb(x.status, j); };
+    x.onerror = function () { cb(0, null); };
+    x.send();
+  }
+
+  function start() {
+    api('GET', '/api/info', function (st, info) {
+      if (!info) { $('main').hidden = false; return; }
+      maxUpload = info.maxUploadBytes;
+      $('limit').textContent = '可以一次选多个，单个文件最大 ' + fmtSize(maxUpload);
+      if (info.needToken && !info.authorized) { $('tokenCard').hidden = false; $('main').hidden = true; return; }
+      $('tokenCard').hidden = true; $('main').hidden = false;
+      refresh();
+    });
+  }
+  $('tokenBtn').onclick = function () {
+    token = $('tokenInput').value.trim();
+    try { localStorage.setItem('lanshare_token', token); } catch (e) {}
+    document.cookie = 'lanshare_token=' + encodeURIComponent(token) + '; path=/; max-age=31536000; SameSite=Lax';
+    api('GET', '/api/info', function (st, info) {
+      if (info && info.authorized) start(); else $('tokenErr').textContent = '口令不对';
+    });
+  };
+
+  function refresh() {
+    api('GET', '/api/files', function (st, data) {
+      if (st === 401) { start(); return; }
+      if (!data) return;
+      $('free').textContent = '剩余空间 ' + fmtSize(data.free);
+      var tb = $('list'); tb.textContent = '';
+      $('empty').hidden = data.files.length > 0;
+      data.files.forEach(function (f) {
+        var tr = document.createElement('tr');
+        var href = '/d/' + encodeURIComponent(f.name);
+        var td1 = document.createElement('td'); td1.className = 'name';
+        var a = document.createElement('a'); a.href = href + '?inline=1'; a.target = '_blank'; a.textContent = f.name; td1.appendChild(a);
+        var td2 = document.createElement('td'); td2.className = 'meta'; td2.textContent = fmtSize(f.size);
+        var td3 = document.createElement('td'); td3.className = 'meta time'; td3.textContent = fmtTime(f.mtime);
+        var td4 = document.createElement('td'); td4.className = 'ops';
+        var dl = document.createElement('a'); dl.className = 'btn'; dl.href = href; dl.textContent = '下载';
+        var del = document.createElement('button'); del.textContent = '删除';
+        del.onclick = function () {
+          if (!confirm('删除 ' + f.name + '？')) return;
+          api('DELETE', '/api/files/' + encodeURIComponent(f.name), function () { refresh(); });
+        };
+        td4.appendChild(dl); td4.appendChild(document.createTextNode(' ')); td4.appendChild(del);
+        tr.appendChild(td1); tr.appendChild(td2); tr.appendChild(td3); tr.appendChild(td4);
+        tb.appendChild(tr);
+      });
+    });
+  }
+
+  // 上传：请求体就是文件本身（不用 multipart），服务器边收边写盘
+  var queue = [], busy = false;
+  function enqueue(files) { for (var i = 0; i < files.length; i++) queue.push(files[i]); next(); }
+  function next() {
+    if (busy || !queue.length) return;
+    busy = true;
+    var file = queue.shift();
+    var job = document.createElement('div'); job.className = 'job';
+    var label = document.createElement('div'); label.textContent = file.name + ' · ' + fmtSize(file.size);
+    var bar = document.createElement('div'); bar.className = 'bar'; var fill = document.createElement('i'); bar.appendChild(fill);
+    job.appendChild(label); job.appendChild(bar); $('jobs').prepend(job);
+    if (maxUpload && file.size > maxUpload) { job.className = 'job fail'; label.textContent += ' · 超过上限'; busy = false; next(); return; }
+    var x = new XMLHttpRequest(), t0 = Date.now();
+    x.open('POST', '/api/upload?name=' + encodeURIComponent(file.name));
+    if (token) x.setRequestHeader('X-Token', token);
+    x.upload.onprogress = function (e) {
+      if (!e.lengthComputable) return;
+      var pct = e.loaded / e.total * 100, secs = (Date.now() - t0) / 1000;
+      fill.style.width = pct.toFixed(1) + '%';
+      label.textContent = file.name + ' · ' + pct.toFixed(0) + '% · ' + (secs > 0.3 ? fmtSize(e.loaded / secs) + '/s' : '');
+    };
+    x.onload = function () {
+      var j = null; try { j = JSON.parse(x.responseText); } catch (e) {}
+      if (x.status === 201) { job.className = 'job done'; fill.style.width = '100%'; label.textContent = '✓ ' + (j ? j.name : file.name) + ' · ' + fmtSize(file.size); }
+      else { job.className = 'job fail'; label.textContent = '✗ ' + file.name + ' · ' + ((j && j.error) || ('HTTP ' + x.status)); }
+      busy = false; refresh(); next();
+    };
+    x.onerror = function () { job.className = 'job fail'; label.textContent = '✗ ' + file.name + ' · 网络中断'; busy = false; next(); };
+    x.send(file);
+  }
+
+  var drop = $('drop'), picker = $('picker');
+  drop.onclick = function () { picker.click(); };
+  picker.onchange = function () { enqueue(picker.files); picker.value = ''; };
+  drop.ondragover = function (e) { e.preventDefault(); drop.classList.add('over'); };
+  drop.ondragleave = function () { drop.classList.remove('over'); };
+  drop.ondrop = function (e) { e.preventDefault(); drop.classList.remove('over'); enqueue(e.dataTransfer.files); };
+
+  $('sendText').onclick = function () {
+    var txt = $('text').value;
+    if (!txt.trim()) return;
+    var d = new Date(), p = function (x) { return (x < 10 ? '0' : '') + x; };
+    var name = '文字-' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.txt';
+    var blob = new Blob([txt], { type: 'text/plain' });
+    blob.name = name;
+    var f; try { f = new File([txt], name, { type: 'text/plain' }); } catch (e) { f = blob; }
+    enqueue([f]);
+    $('text').value = '';
+    $('textMsg').textContent = '已发送：' + name;
+  };
+
+  start();
+  setInterval(function () { if (!$('main').hidden && !busy) refresh(); }, 5000);
+})();
+</script>
 </body>
 </html>

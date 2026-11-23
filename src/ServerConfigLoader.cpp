@@ -67,6 +67,14 @@ bool ServerConfigLoader::loadFromFile(const std::string& path, ServerConfig& con
                 config.errorLogPath = (configDir / fs::path(value)).lexically_normal().string();
             } else if (key == "idle_timeout_ms") {
                 config.idleTimeoutMs = std::stoi(value);
+            } else if (key == "storage") {
+                config.storageDir = (configDir / fs::path(value)).lexically_normal().string();
+            } else if (key == "max_upload_mb") {
+                config.maxUploadBytes = static_cast<uint64_t>(std::stoull(value)) << 20;
+            } else if (key == "token") {
+                config.token = value;
+            } else if (key == "max_header_kb") {
+                config.maxHeaderBytes = static_cast<size_t>(std::stoul(value)) << 10;
             }
         } catch (const std::exception&) {
             errorMessage = "invalid value for key '" + key + "' at line " + std::to_string(lineNo);

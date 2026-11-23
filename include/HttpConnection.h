@@ -1,27 +1,29 @@
 #pragma once
-
 #include "Buffer.h"
 #include "Epoll.h"
+#include "FileStore.h"
 #include "HttpRequest.h"
 #include "ServerConfig.h"
 #include "ServerLogger.h"
 #include "ServerMetrics.h"
 #include "Socket.h"
 #include "StaticFileCache.h"
-#include <cstdint>
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <string>
 
+// 一条 TCP 连接。只在所属 SubReactor 线程里被访问（one loop per thread），内部不加锁。
+// 一个连接同一时刻只处理一个请求：收完请求（含请求体）→ 生成响应 → 写完 → 再处理 Buffer 里的下一个请求（pipeline）。
 class HttpConnection {
 public:
     HttpConnection(int fd,
                    const ServerConfig& config,
                    std::shared_ptr<ServerMetrics> metrics,
                    std::shared_ptr<ServerLogger> logger,
-                   std::shared_ptr<StaticFileCache> fileCache);
+                   std::shared_ptr<StaticFileCache> fileCache,
+                   std::shared_ptr<FileStore> fileStore);
     ~HttpConnection();
-
     HttpConnection(const HttpConnection&) = delete;
     HttpConnection& operator=(const HttpConnection&) = delete;
 
@@ -35,34 +37,69 @@ public:
     void closeConnection();
 
 private:
-    void process();
+    enum class State {
+        kReadHeader,   // 等请求头
+        kReadBody,     // 正在把上传的请求体流式写进临时文件
+        kDiscardBody,  // 拒绝了请求但还要把请求体读掉，才能接着处理下一个请求
+        kResponding,   // 响应已生成，等写完
+    };
+
+    void process();                 // 状态机推进：尽可能多地消费 inputBuffer_
+    void route();                   // 请求头到齐后分发
+    void consumeUploadBody();
+    void finishUpload();
+    void abortUpload();
+    void armAfterWrite(Epoll& ep);  // 写完一个响应后：继续下一个请求，或者重新关注读事件
+
+    // ---- 各类请求 ----
+    void serveStatic(const std::string& path);
+    void serveDownload(const std::string& name);
+    void serveFileRange(const std::string& fullPath, uint64_t size, time_t mtime, int64_t mtimeNs,
+                        const std::string& contentType, const std::string& disposition);
+    void serveList();
+    void serveInfo();
+    void serveDelete(const std::string& name);
+    void beginUpload();
+
+    // ---- 响应工具 ----
+    bool authorized() const;
+    void respond(int code, const std::string& contentType, const std::string& body,
+                 const std::string& extraHeaders = "");
+    void respondJson(int code, const std::string& json) { respond(code, "application/json; charset=utf-8", json); }
+    void respondError(int code, const std::string& message);
+    std::string statusLine(int code) const;
     void touchActivity();
-    void logAccess(const std::string& method,
-                   const std::string& path,
-                   int statusCode,
-                   size_t responseBytes);
-    void appendResponse(const std::string& status,
-                        const std::string& contentType,
-                        const std::string& body,
-                        bool includeBody);
-    void serveMetrics(bool includeBody);
-    std::string resolveRequestPath() const;
+    void logAccess(int statusCode, uint64_t bytes);
     static std::string detectMimeType(const std::string& path);
 
     Socket socket_;
     Buffer inputBuffer_;
     Buffer outputBuffer_;
     HttpRequest request_;
-    bool keepAlive_;
-    bool headRequest_;
-    bool responseReady_;
-    bool activeTracked_;
-    int fileFd_;
-    off_t fileOffset_;
-    size_t fileLen_;
+    State state_ = State::kReadHeader;
+    bool keepAlive_ = false;
+    bool headOnly_ = false;
+    bool peerShutdown_ = false;     // 对端已关闭写端（读到 0）：把已收到的请求处理完、响应发完再关
+    bool activeTracked_ = true;
+
+    // 上传
+    int uploadFd_ = -1;
+    std::string uploadTmp_;
+    std::string uploadName_;
+    uint64_t bodyRemaining_ = 0;
+    uint64_t uploadBytes_ = 0;
+    int pendingStatus_ = 0;         // kDiscardBody 结束后要回的状态码
+    std::string pendingMessage_;
+
+    // sendfile 发送大文件
+    int fileFd_ = -1;
+    off_t fileOffset_ = 0;
+    off_t fileEnd_ = 0;
+
     ServerConfig config_;
     std::shared_ptr<ServerMetrics> metrics_;
     std::shared_ptr<ServerLogger> logger_;
     std::shared_ptr<StaticFileCache> fileCache_;
+    std::shared_ptr<FileStore> fileStore_;
     std::atomic<int64_t> lastActiveMs_;
 };

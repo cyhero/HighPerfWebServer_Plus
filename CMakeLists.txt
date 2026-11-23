@@ -11,6 +11,7 @@ add_executable(server
     main.cpp
     src/Buffer.cpp
     src/Epoll.cpp
+    src/FileStore.cpp
     src/HttpConnection.cpp
     src/HttpRequest.cpp
     src/IdleTimerManager.cpp

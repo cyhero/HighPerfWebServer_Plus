@@ -1,127 +1,120 @@
 #include "HttpRequest.h"
-
 #include "Buffer.h"
-
+#include "HttpUtil.h"
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 
 void HttpRequest::init() {
+    headerDone_ = false;
     method_.clear();
+    target_.clear();
     path_.clear();
     version_.clear();
-    body_.clear();
-    state_ = REQUEST_LINE;
     headers_.clear();
+    query_.clear();
+    contentLength_ = 0;
+    contentLengthValid_ = true;
 }
 
-bool HttpRequest::isKeepAlive() const {
-    if (headers_.count("Connection")) {
-        return headers_.find("Connection")->second == "keep-alive" && version_ == "HTTP/1.1";
+HttpRequest::ParseResult HttpRequest::parse(Buffer& buff, size_t maxHeaderBytes) {
+    if (headerDone_) return ParseResult::kOk;
+    const char* begin = buff.peek();
+    const char* end = begin + buff.readableBytes();
+    static const char kEnd[] = "\r\n\r\n";
+    const char* headerEnd = std::search(begin, end, kEnd, kEnd + 4);
+    if (headerEnd == end) {
+        // 还没收全：如果已经超过上限，就不用再等了（防止慢速发送超大请求头把内存吃光）
+        return buff.readableBytes() > maxHeaderBytes ? ParseResult::kTooLarge : ParseResult::kNeedMore;
     }
-    return version_ == "HTTP/1.1";
-}
-
-bool HttpRequest::parse(Buffer& buff) {
-    const char CRLF[] = "\r\n";
-    if (buff.readableBytes() <= 0) {
-        return false;
+    if (static_cast<size_t>(headerEnd - begin) + 4 > maxHeaderBytes) {
+        return ParseResult::kTooLarge;
     }
+    // 允许请求之间夹杂空行（RFC 7230 3.5：服务器应忽略请求行之前的空行）
+    while (begin + 1 < headerEnd && begin[0] == '\r' && begin[1] == '\n') begin += 2;
 
-    while (buff.readableBytes() && state_ != FINISH) {
-        const char* lineEnd = std::search(buff.peek(), buff.peek() + buff.readableBytes(), CRLF, CRLF + 2);
-        if (lineEnd == buff.peek() + buff.readableBytes()) {
-            break;
+    const std::string block(begin, headerEnd);
+    buff.retrieveUntil(headerEnd + 4);
+
+    size_t pos = 0;
+    bool first = true;
+    while (pos <= block.size()) {
+        size_t eol = block.find("\r\n", pos);
+        if (eol == std::string::npos) eol = block.size();
+        const std::string line = block.substr(pos, eol - pos);
+        if (first) {
+            if (!parseRequestLine_(line)) return ParseResult::kBad;
+            first = false;
+        } else if (!line.empty()) {
+            if (!parseHeaderLine_(line)) return ParseResult::kBad;
         }
-
-        std::string line(buff.peek(), lineEnd);
-        switch (state_) {
-        case REQUEST_LINE:
-            if (!parseRequestLine_(line)) {
-                return false;
-            }
-            parsePath_();
-            break;
-        case HEADERS:
-            parseHeader_(line);
-            if (line.empty()) {
-                state_ = FINISH;
-            }
-            break;
-        case BODY:
-            parseBody_(line);
-            break;
-        case FINISH:
-            break;
-        }
-        buff.retrieveUntil(lineEnd + 2);
+        pos = eol + 2;
     }
-    return true;
+    if (first) return ParseResult::kBad;
+
+    auto it = headers_.find("content-length");
+    if (it != headers_.end()) {
+        const std::string& v = it->second;
+        contentLengthValid_ = !v.empty() && v.size() <= 19 &&
+                              std::all_of(v.begin(), v.end(), [](unsigned char c) { return std::isdigit(c); });
+        contentLength_ = contentLengthValid_ ? std::stoull(v) : 0;
+    }
+    headerDone_ = true;
+    return ParseResult::kOk;
 }
 
 bool HttpRequest::parseRequestLine_(const std::string& line) {
-    const size_t methodEnd = line.find(' ');
-    if (methodEnd == std::string::npos) {
-        return false;
-    }
-    method_ = line.substr(0, methodEnd);
+    const size_t sp1 = line.find(' ');
+    if (sp1 == std::string::npos || sp1 == 0) return false;
+    const size_t sp2 = line.find(' ', sp1 + 1);
+    if (sp2 == std::string::npos || sp2 == sp1 + 1) return false;
+    method_ = line.substr(0, sp1);
+    target_ = line.substr(sp1 + 1, sp2 - sp1 - 1);
+    version_ = line.substr(sp2 + 1);
+    if (version_ != "HTTP/1.1" && version_ != "HTTP/1.0") return false;
+    if (target_.empty() || target_[0] != '/') return false;
 
-    const size_t pathEnd = line.find(' ', methodEnd + 1);
-    if (pathEnd == std::string::npos) {
-        return false;
+    std::string rawPath = target_;
+    const size_t hash = rawPath.find('#');
+    if (hash != std::string::npos) rawPath.resize(hash);
+    const size_t q = rawPath.find('?');
+    if (q != std::string::npos) {
+        query_ = http::parseQuery(rawPath.substr(q + 1));
+        rawPath.resize(q);
     }
-    path_ = line.substr(methodEnd + 1, pathEnd - methodEnd - 1);
-    version_ = line.substr(pathEnd + 1);
-    state_ = HEADERS;
+    path_ = http::urlDecode(rawPath);
+    if (path_.find('\0') != std::string::npos) return false;   // %00 截断攻击
     return true;
 }
 
-void HttpRequest::parseHeader_(const std::string& line) {
+bool HttpRequest::parseHeaderLine_(const std::string& line) {
     const size_t colon = line.find(':');
-    if (colon == std::string::npos) {
-        return;
-    }
-    std::string key = line.substr(0, colon);
-    std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return static_cast<char>(c); });
-
-    size_t valStart = colon + 1;
-    while (valStart < line.size() && line[valStart] == ' ') {
-        ++valStart;
-    }
-    std::string value = line.substr(valStart);
-    if (key == "Connection") {
-        std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
-            return static_cast<char>(std::tolower(c));
-        });
-    }
-    headers_[key] = value;
+    if (colon == std::string::npos || colon == 0) return false;
+    std::string key = http::toLower(line.substr(0, colon));
+    size_t vs = colon + 1;
+    while (vs < line.size() && (line[vs] == ' ' || line[vs] == '\t')) ++vs;
+    size_t ve = line.size();
+    while (ve > vs && (line[ve - 1] == ' ' || line[ve - 1] == '\t')) --ve;
+    headers_[key] = line.substr(vs, ve - vs);
+    return true;
 }
 
-void HttpRequest::parseBody_(const std::string& line) {
-    body_ = line;
-    state_ = FINISH;
+std::string HttpRequest::query(const std::string& key) const {
+    auto it = query_.find(key);
+    return it == query_.end() ? std::string() : it->second;
 }
 
-void HttpRequest::parsePath_() {
-    if (path_ == "/") {
-        path_ = "/index.html";
-    }
+std::string HttpRequest::header(const std::string& lowerKey) const {
+    auto it = headers_.find(lowerKey);
+    return it == headers_.end() ? std::string() : it->second;
 }
 
-std::string HttpRequest::path() const {
-    return path_;
+bool HttpRequest::isChunked() const {
+    return http::toLower(header("transfer-encoding")).find("chunked") != std::string::npos;
 }
 
-std::string HttpRequest::method() const {
-    return method_;
-}
-
-std::string HttpRequest::version() const {
-    return version_;
-}
-
-std::string HttpRequest::getHeader(const std::string& key) const {
-    if (headers_.count(key)) {
-        return headers_.at(key);
-    }
-    return "";
+bool HttpRequest::isKeepAlive() const {
+    const std::string conn = http::toLower(header("connection"));
+    if (version_ == "HTTP/1.1") return conn.find("close") == std::string::npos;     // 1.1 默认长连接
+    return conn.find("keep-alive") != std::string::npos;                              // 1.0 默认短连接
 }

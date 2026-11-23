@@ -19,6 +19,10 @@
 #include "Socket.h"
 #include "StaticFileCache.h"
 #include "SubReactor.h"
+#include "FileStore.h"
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
 
 namespace {
 std::atomic<bool> gRunning{true};
@@ -31,6 +35,7 @@ void printUsage(const char* program) {
     std::cout << "Usage: " << program
               << " [--host IP] [--port PORT] [--threads N] [--resources PATH]"
               << " [--access-log PATH] [--error-log PATH] [--idle-timeout-ms N]"
+              << " [--storage DIR] [--max-upload-mb N] [--token TOKEN]"
               << " [--config PATH]\n";
 }
 
@@ -65,6 +70,12 @@ bool parseArgs(int argc, char* argv[], ServerConfig& config) {
             config.errorLogPath = argv[++i];
         } else if (arg == "--idle-timeout-ms" && i + 1 < argc) {
             config.idleTimeoutMs = std::stoi(argv[++i]);
+        } else if (arg == "--storage" && i + 1 < argc) {
+            config.storageDir = argv[++i];
+        } else if (arg == "--max-upload-mb" && i + 1 < argc) {
+            config.maxUploadBytes = static_cast<uint64_t>(std::stoull(argv[++i])) << 20;
+        } else if (arg == "--token" && i + 1 < argc) {
+            config.token = argv[++i];
         } else if (arg == "--config" && i + 1 < argc) {
             ++i;
         } else if (arg == "--help" || arg == "-h") {
@@ -77,6 +88,25 @@ bool parseArgs(int argc, char* argv[], ServerConfig& config) {
         }
     }
     return true;
+}
+
+// 列出本机的 IPv4 地址（跳过回环），用来打印"手机上打开 http://192.168.x.x:8888"
+std::vector<std::string> lanAddresses() {
+    std::vector<std::string> out;
+    ifaddrs* list = nullptr;
+    if (getifaddrs(&list) != 0) return out;
+    for (ifaddrs* p = list; p; p = p->ifa_next) {
+        if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
+        const std::string ifname = p->ifa_name ? p->ifa_name : "";
+        if (ifname.rfind("docker", 0) == 0 || ifname.rfind("br-", 0) == 0 || ifname.rfind("veth", 0) == 0) continue;  // 容器虚拟网卡，手机连不上
+        char buf[INET_ADDRSTRLEN];
+        const auto* sin = reinterpret_cast<sockaddr_in*>(p->ifa_addr);
+        if (!inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof buf)) continue;
+        if (std::string(buf).rfind("127.", 0) == 0) continue;
+        out.emplace_back(buf);
+    }
+    freeifaddrs(list);
+    return out;
 }
 
 std::string normalizePath(const std::string& path) {
@@ -107,10 +137,16 @@ int main(int argc, char* argv[]) {
     config.resourceRoot = normalizePath(config.resourceRoot);
     config.accessLogPath = normalizePath(config.accessLogPath);
     config.errorLogPath = normalizePath(config.errorLogPath);
+    config.storageDir = normalizePath(config.storageDir);
 
     auto metrics = std::make_shared<ServerMetrics>();
     auto logger = std::make_shared<ServerLogger>(config.accessLogPath, config.errorLogPath);
     auto fileCache = std::make_shared<StaticFileCache>(config.resourceRoot);
+    auto fileStore = std::make_shared<FileStore>(config.storageDir);
+    if (!fileStore->ok()) {
+        std::cerr << "storage dir not writable: " << config.storageDir << '\n';
+        return 1;
+    }
     if (config.threadCount == 0) {
         config.threadCount = 1;
     }
@@ -128,7 +164,7 @@ int main(int argc, char* argv[]) {
     subReactors.reserve(config.threadCount);
     fileCache->warmup("/index.html", "text/html; charset=utf-8");
     for (size_t i = 0; i < config.threadCount; ++i) {
-        subReactors.push_back(std::make_unique<SubReactor>(i, config, metrics, logger, fileCache));
+        subReactors.push_back(std::make_unique<SubReactor>(i, config, metrics, logger, fileCache, fileStore));
         subReactors.back()->start();
     }
 
@@ -138,6 +174,16 @@ int main(int argc, char* argv[]) {
                  " access_log=" + config.accessLogPath +
                  " error_log=" + config.errorLogPath +
                  " idle_timeout_ms=" + std::to_string(config.idleTimeoutMs));
+    logger->info("storage=" + config.storageDir + " max_upload_mb=" + std::to_string(config.maxUploadBytes >> 20) +
+                 (config.token.empty() ? " token=<none>" : " token=<set>"));
+    std::cout << "LAN Share is running. Open one of these on your phone or another computer:\n";
+    for (const auto& ip : lanAddresses()) {
+        std::cout << "  http://" << ip << ":" << config.port << "/\n";
+    }
+    if (config.token.empty()) {
+        std::cout << "  (no token set: anyone on this network can upload/download; use --token to protect it)\n";
+    }
+    std::cout.flush();
 
     size_t nextReactorIndex = 0;
     while (gRunning.load()) {

@@ -1,45 +1,53 @@
 #pragma once
+// HTTP/1.1 请求头解析器。
+// 设计：等到整个请求头（以 \r\n\r\n 结尾）都到齐了再一次性解析，避免逐行状态机在头部被拆包时的各种边界；
+// 请求体不在这里读——由 HttpConnection 按 Content-Length 流式处理（上传大文件时不能整个放进内存）。
+#include <cstdint>
 #include <string>
 #include <unordered_map>
-#include <algorithm>
- class Buffer;
-//前置声明
+
+class Buffer;
+
 class HttpRequest {
 public:
- bool isComplete() const {return state_==FINISH;}
- //HTTP请求的解析状态
- enum ParseState {
-  REQUEST_LINE,//解析请求行
-  HEADERS,//解析请求头
-  BODY,//解析请求体
-  FINISH,//完成
- };
+    enum class ParseResult {
+        kNeedMore,   // 请求头还没收全
+        kOk,         // 请求头解析完成，已从 Buffer 里取走
+        kBad,        // 格式错误 -> 400
+        kTooLarge,   // 请求头超过上限 -> 431
+    };
 
- HttpRequest(){init();}
- ~HttpRequest()=default;
+    HttpRequest() { init(); }
+    void init();
 
- void init();
- //核心接口，解析Buffer里的数据
- bool parse(Buffer& buff);
+    ParseResult parse(Buffer& buff, size_t maxHeaderBytes);
+    bool headerDone() const { return headerDone_; }
 
-  //获取解析接口的数据
-  std::string path() const;
-  std::string method() const;
-  std::string version() const;
-  std::string getHeader(const std::string& key) const;
-  //判断是不是长连接
-  bool isKeepAlive() const;
+    const std::string& method() const { return method_; }
+    const std::string& target() const { return target_; }      // 原始请求目标（含查询串，未解码）
+    const std::string& path() const { return path_; }          // 已解码的路径，不含查询串
+    const std::string& version() const { return version_; }
+    std::string query(const std::string& key) const;            // 查询参数（已解码），没有返回空串
+    std::string header(const std::string& lowerKey) const;      // 头部名不区分大小写，传小写
+    bool hasHeader(const std::string& lowerKey) const { return headers_.count(lowerKey) > 0; }
+
+    // Content-Length：没有该头返回 0；值非法时 contentLengthValid() 为 false
+    uint64_t contentLength() const { return contentLength_; }
+    bool contentLengthValid() const { return contentLengthValid_; }
+    bool isChunked() const;
+    bool isKeepAlive() const;
+
 private:
-  //解析具体部分的私有方法
-  bool parseRequestLine_(const std::string& line);
- void parseHeader_(const std::string& line);
- void parseBody_(const std::string& line);
- //处理路径，比如把/变成/index.html这种
- void parsePath_();
- ParseState state_;
- std::string method_;
- std::string path_;
- std::string version_;
- std::string body_;
- std::unordered_map<std::string,std::string> headers_;
+    bool parseRequestLine_(const std::string& line);
+    bool parseHeaderLine_(const std::string& line);
+
+    bool headerDone_;
+    std::string method_;
+    std::string target_;
+    std::string path_;
+    std::string version_;
+    std::unordered_map<std::string, std::string> headers_;
+    std::unordered_map<std::string, std::string> query_;
+    uint64_t contentLength_;
+    bool contentLengthValid_;
 };

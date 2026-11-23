@@ -16,6 +16,7 @@ public:
     ServerLogger& operator=(const ServerLogger&) = delete;
 
     void access(const std::string& message);
+    bool accessEnabled() const { return accessEnabled_; }
     void info(const std::string& message);
     void warn(const std::string& message);
     void error(const std::string& message);

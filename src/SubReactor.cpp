@@ -14,12 +14,14 @@ SubReactor::SubReactor(size_t index,
                        const ServerConfig& config,
                        std::shared_ptr<ServerMetrics> metrics,
                        std::shared_ptr<ServerLogger> logger,
-                       std::shared_ptr<StaticFileCache> fileCache)
+                       std::shared_ptr<StaticFileCache> fileCache,
+                       std::shared_ptr<FileStore> fileStore)
     : index_(index),
       config_(config),
       metrics_(std::move(metrics)),
       logger_(std::move(logger)),
       fileCache_(std::move(fileCache)),
+      fileStore_(std::move(fileStore)),
       epoll_(),
       timerManager_(config_.idleTimeoutMs),
       wakeFd_(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)),
@@ -103,11 +105,13 @@ void SubReactor::run() {
                 conn->handleWrite(epoll_);
             }
 
-            timerManager_.schedule(conn);
             if (conn->isClosed()) {
-                epoll_.delFd(fd);
+                // fd 已经在连接内部 close 掉了，内核会自动把它从 epoll 里移除。
+                // 这里不能再 delFd(fd)：close 之后这个 fd 号可能已经被主线程 accept 给了新连接（TSan 实测到的竞态）。
                 connections_.erase(fd);
+                continue;
             }
+            timerManager_.schedule(conn);
         }
 
         processPendingConnections();
@@ -134,7 +138,7 @@ void SubReactor::processPendingConnections() {
         const int clientFd = localQueue.front();
         localQueue.pop();
 
-        auto conn = std::make_shared<HttpConnection>(clientFd, config_, metrics_, logger_, fileCache_);
+        auto conn = std::make_shared<HttpConnection>(clientFd, config_, metrics_, logger_, fileCache_, fileStore_);
         connections_[clientFd] = conn;
         epoll_.addFd(clientFd, EPOLLIN | EPOLLET | EPOLLONESHOT | EPOLLRDHUP);
         timerManager_.schedule(conn);
