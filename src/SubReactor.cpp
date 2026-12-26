@@ -8,6 +8,7 @@
 
 namespace {
 constexpr uint64_t kWakeSignal = 1;
+constexpr size_t kMaxConnPoolSize = 256;
 }
 
 SubReactor::SubReactor(size_t index,
@@ -30,6 +31,7 @@ SubReactor::SubReactor(size_t index,
         throw std::runtime_error("eventfd create error");
     }
     epoll_.addFd(wakeFd_, EPOLLIN | EPOLLET);
+    connPool_.reserve(256);
 }
 
 SubReactor::~SubReactor() {
@@ -38,6 +40,29 @@ SubReactor::~SubReactor() {
         close(wakeFd_);
         wakeFd_ = -1;
     }
+}
+
+bool SubReactor::enableReusePortAcceptor(const InetAddress& addr) {
+#ifdef SO_REUSEPORT
+    try {
+        auto sock = std::make_unique<Socket>();
+        sock->bind(addr, /*reusePort=*/true);
+        sock->listen();
+        sock->setNonBlocking();
+        const int fd = sock->getFd();
+        epoll_.addFd(fd, EPOLLIN | EPOLLET);
+        listenFd_ = fd;
+        listenSocket_ = std::move(sock);
+        return true;
+    } catch (...) {
+        listenFd_ = -1;
+        listenSocket_.reset();
+        return false;
+    }
+#else
+    (void)addr;
+    return false;
+#endif
 }
 
 void SubReactor::start() {
@@ -68,6 +93,63 @@ void SubReactor::enqueueConnection(int clientFd) {
     }
 }
 
+void SubReactor::attachClientFd(int clientFd, int64_t nowMs) {
+    if (clientFd < 0) return;
+    if (static_cast<size_t>(clientFd) >= connections_.size()) {
+        connections_.resize(static_cast<size_t>(clientFd) + 1024);
+    }
+    if (connections_[clientFd]) {
+        timerManager_.remove(connections_[clientFd].get());
+        connections_[clientFd]->closeConnection();
+        recycleConnection(clientFd);
+    }
+
+    std::unique_ptr<HttpConnection> conn;
+    if (!connPool_.empty()) {
+        conn = std::move(connPool_.back());
+        connPool_.pop_back();
+        conn->resetForNewFd(clientFd, nowMs);
+    } else {
+        conn = std::make_unique<HttpConnection>(clientFd, config_, metrics_, logger_, fileCache_, fileStore_);
+        conn->setNowMs(nowMs);
+    }
+    HttpConnection* raw = conn.get();
+    epoll_.addFd(clientFd, EPOLLIN | EPOLLET | EPOLLRDHUP);
+    connections_[clientFd] = std::move(conn);
+    timerManager_.touch(raw);
+}
+
+void SubReactor::recycleConnection(int fd) {
+    auto conn = std::move(connections_[fd]);
+    if (conn && conn->isPoolable() && connPool_.size() < kMaxConnPoolSize) {
+        connPool_.push_back(std::move(conn));
+    }
+}
+
+void SubReactor::acceptLoop(int64_t nowMs) {
+    if (!listenSocket_) return;
+    while (true) {
+        InetAddress clientAddr;
+        const int clientFd = listenSocket_->acceptNonBlocking(clientAddr);
+        if (clientFd == -1) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            if (logger_) {
+                logger_->warn("accept failed: " + std::string(std::strerror(errno)));
+            }
+            break;
+        }
+        if (metrics_) {
+            metrics_->onAccept();
+        }
+        attachClientFd(clientFd, nowMs);
+    }
+}
+
 void SubReactor::run() {
     if (logger_) {
         logger_->info("sub reactor #" + std::to_string(index_) + " started");
@@ -84,6 +166,10 @@ void SubReactor::run() {
         for (int i = 0; i < nfds; ++i) {
             const auto& event = events[i];
             const int fd = event.data.fd;
+            if (fd == listenFd_) {
+                acceptLoop(nowMs);
+                continue;
+            }
             if (fd == wakeFd_) {
                 handleWakeup();
                 if (hasPending_.load(std::memory_order_acquire)) {
@@ -101,7 +187,7 @@ void SubReactor::run() {
                 timerManager_.remove(conn);
                 epoll_.delFd(fd);
                 conn->closeConnection();
-                connections_[fd].reset();
+                recycleConnection(fd);
                 continue;
             }
 
@@ -114,7 +200,7 @@ void SubReactor::run() {
 
             if (conn->isClosed()) {
                 timerManager_.remove(conn);
-                connections_[fd].reset();
+                recycleConnection(fd);
                 continue;
             }
             timerManager_.touch(conn);
@@ -132,6 +218,7 @@ void SubReactor::run() {
             conn.reset();
         }
     }
+    connPool_.clear();
 
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
@@ -162,23 +249,7 @@ void SubReactor::processPendingConnections(int64_t nowMs) {
     while (!localQueue.empty()) {
         const int clientFd = localQueue.front();
         localQueue.pop();
-
-        if (clientFd < 0) continue;
-        if (static_cast<size_t>(clientFd) >= connections_.size()) {
-            connections_.resize(static_cast<size_t>(clientFd) + 1024);
-        }
-        if (connections_[clientFd]) {
-            timerManager_.remove(connections_[clientFd].get());
-            connections_[clientFd]->closeConnection();
-            connections_[clientFd].reset();
-        }
-
-        auto conn = std::make_unique<HttpConnection>(clientFd, config_, metrics_, logger_, fileCache_, fileStore_);
-        conn->setNowMs(nowMs);
-        HttpConnection* raw = conn.get();
-        epoll_.addFd(clientFd, EPOLLIN | EPOLLET | EPOLLRDHUP);
-        connections_[clientFd] = std::move(conn);
-        timerManager_.touch(raw);
+        attachClientFd(clientFd, nowMs);
     }
 
     wakePending_.store(false, std::memory_order_release);
@@ -196,7 +267,7 @@ void SubReactor::processExpiredConnections(int64_t nowMs) {
         }
         epoll_.delFd(fd);
         conn->closeForTimeout();
-        connections_[fd].reset();
+        recycleConnection(fd);
     }
 }
 

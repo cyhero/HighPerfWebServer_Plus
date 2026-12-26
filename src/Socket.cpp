@@ -2,6 +2,7 @@
 
 #include "InetAddress.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
 #include <stdexcept>
@@ -9,7 +10,7 @@
 #include <unistd.h>
 
 Socket::Socket() : fd_(-1) {
-    fd_ = socket(AF_INET, SOCK_STREAM, 0);
+    fd_ = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd_ == -1) {
         throw std::runtime_error("socket create error");
     }
@@ -27,16 +28,24 @@ Socket::~Socket() {
     }
 }
 
-void Socket::bind(const InetAddress& addr) {
+void Socket::bind(const InetAddress& addr, bool reusePort) {
     int opt = 1;
     setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+#ifdef SO_REUSEPORT
+    if (reusePort) {
+        setsockopt(fd_, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
+    }
+#else
+    (void)reusePort;
+#endif
     if (::bind(fd_, reinterpret_cast<const struct sockaddr*>(addr.getAddr()), addr.getAddrLen()) == -1) {
         throw std::runtime_error("socket bind error");
     }
 }
 
 void Socket::listen() {
-    if (::listen(fd_, SOMAXCONN) == -1) {
+    const int backlog = std::max(SOMAXCONN, 4096);
+    if (::listen(fd_, backlog) == -1) {
         throw std::runtime_error("socket listen error");
     }
 }
@@ -79,6 +88,13 @@ void Socket::setNonBlocking() {
 
 int Socket::getFd() const {
     return fd_;
+}
+
+void Socket::reset(int fd) {
+    if (fd_ != -1) {
+        ::close(fd_);
+    }
+    fd_ = fd;
 }
 
 Socket::Socket(Socket&& other) noexcept : fd_(other.fd_) {

@@ -36,6 +36,8 @@ public:
     int64_t lastActiveMs() const;
     void closeConnection();
     void setNowMs(int64_t nowMs) { cachedNowMs_ = nowMs; }
+    void resetForNewFd(int fd, int64_t nowMs);
+    bool isPoolable() const { return inputBuffer_.capacity() <= 65536 && outputBuffer_.capacity() <= 65536; }
 
 private:
     enum class State {

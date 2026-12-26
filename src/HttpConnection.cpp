@@ -100,10 +100,48 @@ HttpConnection::HttpConnection(int fd,
       fileStore_(std::move(fileStore)),
       cachedNowMs_(nowMs()),
       lastActiveMs_(cachedNowMs_) {
-    socket_.setNonBlocking();
-    // 关掉 Nagle：响应头和 sendfile 的文件体是分两次发的，不关的话第二段要等对端的延迟 ACK（约 40ms）。
+    // accept4 already sets SOCK_NONBLOCK | SOCK_CLOEXEC; skip redundant fcntl syscalls.
     int one = 1;
     ::setsockopt(socket_.getFd(), IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+}
+
+void HttpConnection::resetForNewFd(int fd, int64_t nowMsVal) {
+    abortUpload();
+    if (fileFd_ != -1) {
+        ::close(fileFd_);
+        fileFd_ = -1;
+    }
+    socket_.reset(fd);
+    int one = 1;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    inputBuffer_.retrieveAll();
+    outputBuffer_.retrieveAll();
+    request_.init();
+    state_ = State::kReadHeader;
+    keepAlive_ = false;
+    headOnly_ = false;
+    peerShutdown_ = false;
+    activeTracked_ = true;
+    writeEventArmed_ = false;
+    uploadFd_ = -1;
+    uploadTmp_.clear();
+    uploadName_.clear();
+    bodyRemaining_ = 0;
+    uploadBytes_ = 0;
+    pendingStatus_ = 0;
+    pendingMessage_.clear();
+    fileOffset_ = 0;
+    fileEnd_ = 0;
+    zcHdrPtr_ = nullptr;
+    zcHdrLen_ = 0;
+    zcBodyPtr_ = nullptr;
+    zcBodyLen_ = 0;
+    zcPin_.reset();
+    cachedNowMs_ = nowMsVal;
+    lastActiveMs_ = nowMsVal;
+    timerPrev_ = nullptr;
+    timerNext_ = nullptr;
+    inTimerList_ = false;
 }
 
 HttpConnection::~HttpConnection() {
