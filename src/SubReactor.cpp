@@ -92,7 +92,7 @@ void SubReactor::run() {
             }
 
             auto& conn = it->second;
-            if (event.events & (EPOLLERR | EPOLLHUP)) {
+            if ((event.events & EPOLLERR) || ((event.events & EPOLLHUP) && !(event.events & EPOLLIN))) {
                 epoll_.delFd(fd);
                 conn->closeConnection();
                 connections_.erase(it);
@@ -101,7 +101,8 @@ void SubReactor::run() {
 
             if (event.events & (EPOLLIN | EPOLLRDHUP)) {
                 conn->handleRead(epoll_);
-            } else if (event.events & EPOLLOUT) {
+            }
+            if (!conn->isClosed() && (event.events & EPOLLOUT)) {
                 conn->handleWrite(epoll_);
             }
 
@@ -121,6 +122,18 @@ void SubReactor::run() {
         entry.second->closeConnection();
     }
     connections_.clear();
+
+    {
+        std::lock_guard<std::mutex> lock(pendingMutex_);
+        while (!pendingConnections_.empty()) {
+            const int pendingFd = pendingConnections_.front();
+            pendingConnections_.pop();
+            ::close(pendingFd);
+            if (metrics_) {
+                metrics_->onClose();
+            }
+        }
+    }
 
     if (logger_) {
         logger_->info("sub reactor #" + std::to_string(index_) + " stopped");

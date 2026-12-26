@@ -69,7 +69,7 @@ void Epoll::delFd(int fd) {
     //摘除时传nullptr即可
     if (epoll_ctl(epfd_,EPOLL_CTL_DEL,fd,nullptr)==-1) {
         int err = errno;
-        std::cerr << "[Epoll] modFd failed, fd=" << fd
+        std::cerr << "[Epoll] delFd failed, fd=" << fd
                   << " errno=" << err
                   << " msg=" << strerror(err) << std::endl;
         return;
