@@ -53,6 +53,7 @@ private:
     std::string path_;
     std::string version_;
     std::vector<std::pair<std::string, std::string>> headers_;
+    size_t headerCount_ = 0;
     std::unordered_map<std::string, std::string> query_;
     uint64_t contentLength_;
     bool contentLengthValid_;

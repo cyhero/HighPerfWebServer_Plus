@@ -45,7 +45,7 @@ void HttpRequest::init() {
     target_.clear();
     path_.clear();
     version_.clear();
-    headers_.clear();
+    headerCount_ = 0;
     if (!query_.empty()) query_.clear();
     contentLength_ = 0;
     contentLengthValid_ = true;
@@ -182,18 +182,23 @@ bool HttpRequest::parseHeaderLine_(std::string_view line) {
     // Store lowercased key for general header() / hasHeader() lookups (only non-Host or all)
     // Skip storing "host" and "user-agent" and "accept" only? No, keep full API fidelity by storing all,
     // reusing vector capacity across requests.
-    std::string key;
-    key.resize(rawKey.size());
-    for (size_t i = 0; i < rawKey.size(); ++i) {
-        key[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(rawKey[i])));
-    }
-    for (auto& kv : headers_) {
-        if (kv.first == key) {
+    // Reuse existing header string slots to eliminate per-request heap allocations
+    for (size_t i = 0; i < headerCount_; ++i) {
+        auto& kv = headers_[i];
+        if (kv.first.size() == rawKey.size() && iequalsAscii(kv.first, rawKey)) {
             kv.second.assign(val.data(), val.size());
             return true;
         }
     }
-    headers_.emplace_back(std::move(key), std::string(val));
+    if (headerCount_ == headers_.size()) {
+        headers_.emplace_back();
+    }
+    auto& slot = headers_[headerCount_++];
+    slot.first.resize(rawKey.size());
+    for (size_t i = 0; i < rawKey.size(); ++i) {
+        slot.first[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(rawKey[i])));
+    }
+    slot.second.assign(val.data(), val.size());
     return true;
 }
 
@@ -203,15 +208,15 @@ std::string HttpRequest::query(const std::string& key) const {
 }
 
 std::string HttpRequest::header(const std::string& lowerKey) const {
-    for (const auto& kv : headers_) {
-        if (kv.first == lowerKey) return kv.second;
+    for (size_t i = 0; i < headerCount_; ++i) {
+        if (headers_[i].first == lowerKey) return headers_[i].second;
     }
     return std::string();
 }
 
 bool HttpRequest::hasHeader(const std::string& lowerKey) const {
-    for (const auto& kv : headers_) {
-        if (kv.first == lowerKey) return true;
+    for (size_t i = 0; i < headerCount_; ++i) {
+        if (headers_[i].first == lowerKey) return true;
     }
     return false;
 }

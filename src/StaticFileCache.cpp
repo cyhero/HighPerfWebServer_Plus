@@ -87,5 +87,46 @@ std::shared_ptr<const StaticFileCache::Entry> StaticFileCache::loadFile(const st
         entry->etag = makeEtag(entry->size, mtimeNs);
     }
     entry->headers = "ETag: " + entry->etag + "\r\nLast-Modified: " + http::httpDate(mtime) + "\r\nCache-Control: no-cache\r\n";
+    const std::string baseHdr =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: " + contentType + "\r\n"
+        "Content-Length: " + std::to_string(entry->content.size()) + "\r\n"
+        + entry->headers;
+    entry->headerKeepAlive = baseHdr + "Connection: keep-alive\r\nServer: HighPerfWebServer/3.0 LanShare\r\n\r\n";
+    entry->headerClose = baseHdr + "Connection: close\r\nServer: HighPerfWebServer/3.0 LanShare\r\n\r\n";
     return entry;
+}
+
+const StaticFileCache::Entry* StaticFileCache::getFast(const std::string& requestPath,
+                                                       const std::string& contentType,
+                                                       int64_t nowMs,
+                                                       std::shared_ptr<const Entry>& outPin,
+                                                       bool* tooLarge) {
+    struct LocalSlot {
+        const StaticFileCache* owner = nullptr;
+        std::string path;
+        std::shared_ptr<const Entry> entry;
+        int64_t cachedAtMs = 0;
+    };
+    // Tiny 4-slot thread-local direct-mapped L1 cache (zero locks, zero atomics on hit)
+    thread_local LocalSlot slots[4];
+    const size_t idx = std::hash<std::string>{}(requestPath) & 3;
+    auto& slot = slots[idx];
+    if (slot.owner == this && slot.entry && slot.path == requestPath && (nowMs - slot.cachedAtMs) < 1000) {
+        if (tooLarge) *tooLarge = false;
+        return slot.entry.get();
+    }
+    auto fresh = get(requestPath, contentType, tooLarge);
+    if (!fresh) {
+        if (slot.owner == this && slot.path == requestPath) {
+            slot.entry.reset();
+        }
+        return nullptr;
+    }
+    slot.owner = this;
+    slot.path = requestPath;
+    slot.entry = fresh;
+    slot.cachedAtMs = nowMs;
+    outPin = std::move(fresh);
+    return slot.entry.get();
 }

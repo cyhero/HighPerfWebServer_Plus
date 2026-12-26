@@ -98,6 +98,13 @@ private:
     off_t fileOffset_ = 0;
     off_t fileEnd_ = 0;
 
+    // Zero-copy writev slices (used for cached static files & preformatted literals)
+    const char* zcHdrPtr_ = nullptr;
+    size_t zcHdrLen_ = 0;
+    const char* zcBodyPtr_ = nullptr;
+    size_t zcBodyLen_ = 0;
+    std::shared_ptr<const StaticFileCache::Entry> zcPin_;
+
     const ServerConfig& config_;
     std::shared_ptr<ServerMetrics> metrics_;
     std::shared_ptr<ServerLogger> logger_;
