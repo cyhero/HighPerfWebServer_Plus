@@ -458,17 +458,36 @@ void HttpConnection::abortUpload() {
 // ======================= 下载 / 静态资源 =======================
 
 void HttpConnection::serveStatic(const std::string& rawPath) {
-    const std::string path = rawPath == "/" ? "/index.html" : rawPath;
-    const std::string mime = detectMimeType(path);
+    static const std::string kIndexPath = "/index.html";
+    const std::string& path = rawPath == "/" ? kIndexPath : rawPath;
     bool tooLarge = false;
-    auto entry = fileCache_ ? fileCache_->get(path, mime, &tooLarge) : nullptr;
+    std::shared_ptr<const StaticFileCache::Entry> pin;
+    // Empty content type: the cache derives the MIME type only when it actually loads the file,
+    // so L1/L2 hits skip detectMimeType's extension copy + lowercase allocation.
+    const StaticFileCache::Entry* entry =
+        fileCache_ ? fileCache_->getFast(path, std::string(), cachedNowMs_, pin, &tooLarge) : nullptr;
     if (entry) {
         if (request_.header("if-none-match") == entry->etag) {
             respond(304, "", "", "ETag: " + entry->etag + "\r\n");
             return;
         }
-        respond(200, entry->contentType, entry->content,
-                entry->headers);
+        // Zero-copy: send the cache entry's preformatted header and body with writev.
+        // pin keeps the entry alive across partial writes / EPOLLOUT.
+        const std::string& hdr = keepAlive_ ? entry->headerKeepAlive : entry->headerClose;
+        zcHdrPtr_ = hdr.data();
+        zcHdrLen_ = hdr.size();
+        if (!headOnly_ && !entry->content.empty()) {
+            zcBodyPtr_ = entry->content.data();
+            zcBodyLen_ = entry->content.size();
+        } else {
+            zcBodyPtr_ = nullptr;
+            zcBodyLen_ = 0;
+        }
+        zcPin_ = std::move(pin);
+        state_ = State::kResponding;
+        touchActivity();
+        if (metrics_) metrics_->onResponse();
+        logAccess(200, entry->content.size());
         return;
     }
     if (tooLarge) {                         // 大的静态文件：不进缓存，走 sendfile
@@ -476,7 +495,7 @@ void HttpConnection::serveStatic(const std::string& rawPath) {
         struct stat st {};
         if (::stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
             const int64_t ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL + st.st_mtim.tv_nsec;
-            serveFileRange(full, static_cast<uint64_t>(st.st_size), st.st_mtime, ns, mime, "");
+            serveFileRange(full, static_cast<uint64_t>(st.st_size), st.st_mtime, ns, detectMimeType(path), "");
             return;
         }
     }
