@@ -37,9 +37,8 @@ void Buffer::retrieveUntil(const char* end) {
 }
 //读写指针归零
 void Buffer::retrieveAll() {
-    bzero(&buffer_[0],buffer_.size());
-    readPos_=0;
-    writePos_=0;
+    readPos_ = 0;
+    writePos_ = 0;
 }
 
 std::string Buffer::retrieveAllAsString() {
@@ -129,6 +128,10 @@ ssize_t Buffer::writeFd(int fd,int* Errno) {
         *Errno=errno;
         return len;
     }
-    readPos_+=len;
+    readPos_ += static_cast<size_t>(len);
+    if (readPos_ == writePos_) {
+        readPos_ = 0;
+        writePos_ = 0;
+    }
     return len;
 }

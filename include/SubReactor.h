@@ -3,9 +3,11 @@
 #include "Epoll.h"
 #include "HttpConnection.h"
 #include "IdleTimerManager.h"
+#include "InetAddress.h"
 #include "ServerConfig.h"
 #include "ServerLogger.h"
 #include "ServerMetrics.h"
+#include "Socket.h"
 #include "StaticFileCache.h"
 #include "FileStore.h"
 #include <atomic>
@@ -13,7 +15,7 @@
 #include <mutex>
 #include <queue>
 #include <thread>
-#include <unordered_map>
+#include <vector>
 
 class SubReactor {
 public:
@@ -28,14 +30,18 @@ public:
     SubReactor(const SubReactor&) = delete;
     SubReactor& operator=(const SubReactor&) = delete;
 
+    bool enableReusePortAcceptor(const InetAddress& addr);
     void start();
     void stop();
     void enqueueConnection(int clientFd);
 
 private:
     void run();
-    void processPendingConnections();
-    void processExpiredConnections();
+    void acceptLoop(int64_t nowMs);
+    void attachClientFd(int clientFd, int64_t nowMs);
+    void recycleConnection(int fd);
+    void processPendingConnections(int64_t nowMs);
+    void processExpiredConnections(int64_t nowMs);
     void handleWakeup();
     void wakeup();
 
@@ -47,11 +53,16 @@ private:
     std::shared_ptr<FileStore> fileStore_;
     Epoll epoll_;
     IdleTimerManager timerManager_;
+    std::unique_ptr<Socket> listenSocket_;
+    int listenFd_ = -1;
     int wakeFd_;
     std::mutex pendingMutex_;
     std::queue<int> pendingConnections_;
-    std::atomic<bool> wakePending_;
-    std::unordered_map<int, std::shared_ptr<HttpConnection>> connections_;
-    std::atomic<bool> running_;
+    std::atomic<bool> hasPending_{false};
+    std::atomic<bool> wakePending_{false};
+    std::vector<std::unique_ptr<HttpConnection>> connections_;
+    std::vector<std::unique_ptr<HttpConnection>> connPool_;
+    std::vector<HttpConnection*> expiredBuf_;
+    std::atomic<bool> running_{false};
     std::thread thread_;
 };

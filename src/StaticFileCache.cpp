@@ -6,6 +6,34 @@
 #include <sstream>
 #include <sys/stat.h>
 
+
+namespace {
+std::string mimeForPath(const std::string& path) {
+    const auto dotPos = path.find_last_of('.');
+    if (dotPos == std::string::npos) return "application/octet-stream";
+    std::string ext = path.substr(dotPos);
+    for (char& c : ext) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    if (ext == ".html" || ext == ".htm") return "text/html; charset=utf-8";
+    if (ext == ".css") return "text/css; charset=utf-8";
+    if (ext == ".js") return "application/javascript; charset=utf-8";
+    if (ext == ".json") return "application/json; charset=utf-8";
+    if (ext == ".txt" || ext == ".md" || ext == ".log") return "text/plain; charset=utf-8";
+    if (ext == ".svg") return "image/svg+xml";
+    if (ext == ".png") return "image/png";
+    if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+    if (ext == ".gif") return "image/gif";
+    if (ext == ".webp") return "image/webp";
+    if (ext == ".ico") return "image/x-icon";
+    if (ext == ".pdf") return "application/pdf";
+    if (ext == ".mp4") return "video/mp4";
+    if (ext == ".webm") return "video/webm";
+    if (ext == ".mp3") return "audio/mpeg";
+    return "application/octet-stream";
+}
+}  // namespace
+
 StaticFileCache::StaticFileCache(std::string resourceRoot, size_t maxFileBytes, size_t maxTotalBytes)
     : resourceRoot_(std::move(resourceRoot)), maxFileBytes_(maxFileBytes), maxTotalBytes_(maxTotalBytes) {}
 
@@ -77,7 +105,7 @@ std::shared_ptr<const StaticFileCache::Entry> StaticFileCache::loadFile(const st
     oss << input.rdbuf();
     auto entry = std::make_shared<Entry>();
     entry->content = oss.str();
-    entry->contentType = contentType;
+    entry->contentType = contentType.empty() ? mimeForPath(fullPath) : contentType;
     entry->size = size;
     entry->mtimeNs = mtimeNs;
     entry->mtime = mtime;
@@ -87,5 +115,49 @@ std::shared_ptr<const StaticFileCache::Entry> StaticFileCache::loadFile(const st
         entry->etag = makeEtag(entry->size, mtimeNs);
     }
     entry->headers = "ETag: " + entry->etag + "\r\nLast-Modified: " + http::httpDate(mtime) + "\r\nCache-Control: no-cache\r\n";
+    const std::string baseHdr =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: " + entry->contentType + "\r\n"
+        "Content-Length: " + std::to_string(entry->content.size()) + "\r\n"
+        + entry->headers;
+    entry->headerKeepAlive = baseHdr + "Connection: keep-alive\r\nServer: HighPerfWebServer/3.0 LanShare\r\n\r\n";
+    entry->headerClose = baseHdr + "Connection: close\r\nServer: HighPerfWebServer/3.0 LanShare\r\n\r\n";
     return entry;
+}
+
+const StaticFileCache::Entry* StaticFileCache::getFast(const std::string& requestPath,
+                                                       const std::string& contentType,
+                                                       int64_t nowMs,
+                                                       std::shared_ptr<const Entry>& outPin,
+                                                       bool* tooLarge) {
+    struct LocalSlot {
+        const StaticFileCache* owner = nullptr;
+        std::string path;
+        std::shared_ptr<const Entry> entry;
+        int64_t cachedAtMs = 0;
+    };
+    // Tiny 4-slot thread-local direct-mapped L1 cache (zero locks, zero atomics on hit)
+    thread_local LocalSlot slots[4];
+    const size_t idx = std::hash<std::string>{}(requestPath) & 3;
+    auto& slot = slots[idx];
+    if (slot.owner == this && slot.entry && slot.path == requestPath && (nowMs - slot.cachedAtMs) < 1000) {
+        if (tooLarge) *tooLarge = false;
+        // Pin for the caller: another request on this thread may evict this L1 slot
+        // while a partially written zero-copy response still points into the entry.
+        outPin = slot.entry;
+        return slot.entry.get();
+    }
+    auto fresh = get(requestPath, contentType, tooLarge);
+    if (!fresh) {
+        if (slot.owner == this && slot.path == requestPath) {
+            slot.entry.reset();
+        }
+        return nullptr;
+    }
+    slot.owner = this;
+    slot.path = requestPath;
+    slot.entry = fresh;
+    slot.cachedAtMs = nowMs;
+    outPin = std::move(fresh);
+    return slot.entry.get();
 }

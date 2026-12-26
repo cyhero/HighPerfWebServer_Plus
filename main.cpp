@@ -151,70 +151,104 @@ int main(int argc, char* argv[]) {
         config.threadCount = 1;
     }
 
-    Socket serverSocket;
     InetAddress serverAddress(config.host.c_str(), config.port);
-    serverSocket.bind(serverAddress);
-    serverSocket.listen();
-    serverSocket.setNonBlocking();
-
-    Epoll acceptorEpoll;
-    acceptorEpoll.addFd(serverSocket.getFd(), EPOLLIN | EPOLLET);
+    fileCache->warmup("/index.html", "text/html; charset=utf-8");
 
     std::vector<std::unique_ptr<SubReactor>> subReactors;
     subReactors.reserve(config.threadCount);
-    fileCache->warmup("/index.html", "text/html; charset=utf-8");
+    bool useReusePort = (config.port > 0);
     for (size_t i = 0; i < config.threadCount; ++i) {
-        subReactors.push_back(std::make_unique<SubReactor>(i, config, metrics, logger, fileCache, fileStore));
-        subReactors.back()->start();
+        auto reactor = std::make_unique<SubReactor>(i, config, metrics, logger, fileCache, fileStore);
+        if (useReusePort && !reactor->enableReusePortAcceptor(serverAddress)) {
+            useReusePort = false;
+        }
+        subReactors.push_back(std::move(reactor));
     }
 
-    logger->info("HighPerfWebServer_Plus listening on " + config.host + ":" + std::to_string(config.port) +
-                 " with main-sub reactor model and " + std::to_string(config.threadCount) + " sub reactors");
-    logger->info("static root=" + config.resourceRoot +
-                 " access_log=" + config.accessLogPath +
-                 " error_log=" + config.errorLogPath +
-                 " idle_timeout_ms=" + std::to_string(config.idleTimeoutMs));
-    logger->info("storage=" + config.storageDir + " max_upload_mb=" + std::to_string(config.maxUploadBytes >> 20) +
-                 (config.token.empty() ? " token=<none>" : " token=<set>"));
-    std::cout << "LAN Share is running. Open one of these on your phone or another computer:\n";
-    for (const auto& ip : lanAddresses()) {
-        std::cout << "  http://" << ip << ":" << config.port << "/\n";
-    }
-    if (config.token.empty()) {
-        std::cout << "  (no token set: anyone on this network can upload/download; use --token to protect it)\n";
-    }
-    std::cout.flush();
+    if (useReusePort) {
+        for (auto& reactor : subReactors) {
+            reactor->start();
+        }
 
-    size_t nextReactorIndex = 0;
-    while (gRunning.load()) {
-        std::vector<epoll_event> activeEvents;
-        acceptorEpoll.poll(activeEvents, 100);
-        for (const auto& event : activeEvents) {
-            if (event.data.fd != serverSocket.getFd()) {
-                continue;
+        logger->info("HighPerfWebServer_Plus listening on " + config.host + ":" + std::to_string(config.port) +
+                     " with SO_REUSEPORT multi-acceptor model and " + std::to_string(config.threadCount) +
+                     " sub reactors");
+        logger->info("static root=" + config.resourceRoot +
+                     " access_log=" + config.accessLogPath +
+                     " error_log=" + config.errorLogPath +
+                     " idle_timeout_ms=" + std::to_string(config.idleTimeoutMs));
+        logger->info("storage=" + config.storageDir +
+                     " max_upload_mb=" + std::to_string(config.maxUploadBytes >> 20) +
+                     " token=" + (config.token.empty() ? "<none>" : "<set>"));
+
+        std::cout << "LAN Share is running. Open one of these on your phone or another computer:\n";
+        const auto addrs = lanAddresses();
+        if (addrs.empty()) {
+            std::cout << "  http://127.0.0.1:" << config.port << "/\n";
+        } else {
+            for (const auto& ip : addrs) {
+                std::cout << "  http://" << ip << ":" << config.port << "/\n";
             }
+        }
+        if (config.token.empty()) {
+            std::cout << "  (no token set: anyone on this network can upload/download; use --token to protect it)\n";
+        }
+        std::cout.flush();
 
-            while (true) {
-                InetAddress clientAddress;
-                const int clientFd = serverSocket.acceptNonBlocking(clientAddress);
-                if (clientFd == -1) {
-                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        while (gRunning.load()) {
+            usleep(50000);
+        }
+    } else {
+        // Fallback: single main acceptor + round-robin dispatch
+        subReactors.clear();
+        Socket serverSocket;
+        serverSocket.bind(serverAddress);
+        serverSocket.listen();
+        serverSocket.setNonBlocking();
+
+        Epoll acceptorEpoll;
+        acceptorEpoll.addFd(serverSocket.getFd(), EPOLLIN | EPOLLET);
+
+        for (size_t i = 0; i < config.threadCount; ++i) {
+            auto reactor = std::make_unique<SubReactor>(i, config, metrics, logger, fileCache, fileStore);
+            reactor->start();
+            subReactors.push_back(std::move(reactor));
+        }
+
+        logger->info("HighPerfWebServer_Plus listening on " + config.host + ":" + std::to_string(config.port) +
+                     " with main-sub reactor model and " + std::to_string(config.threadCount) +
+                     " sub reactors");
+        logger->info("static root=" + config.resourceRoot +
+                     " access_log=" + config.accessLogPath +
+                     " error_log=" + config.errorLogPath +
+                     " idle_timeout_ms=" + std::to_string(config.idleTimeoutMs));
+        logger->info("storage=" + config.storageDir +
+                     " max_upload_mb=" + std::to_string(config.maxUploadBytes >> 20) +
+                     " token=" + (config.token.empty() ? "<none>" : "<set>"));
+
+        size_t nextReactorIndex = 0;
+        std::vector<epoll_event> activeEvents;
+        while (gRunning.load()) {
+            acceptorEpoll.poll(activeEvents, 500);
+            for (const auto& event : activeEvents) {
+                if (event.data.fd != serverSocket.getFd()) {
+                    continue;
+                }
+                while (true) {
+                    InetAddress clientAddress;
+                    const int clientFd = serverSocket.acceptNonBlocking(clientAddress);
+                    if (clientFd == -1) {
+                        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                            break;
+                        }
+                        logger->warn("accept failed: " + std::string(std::strerror(errno)));
                         break;
                     }
-                    logger->warn("accept failed: " + std::string(std::strerror(errno)));
-                    break;
+                    metrics->onAccept();
+                    auto& target = subReactors[nextReactorIndex % subReactors.size()];
+                    target->enqueueConnection(clientFd);
+                    ++nextReactorIndex;
                 }
-
-                metrics->onAccept();
-                if (subReactors.empty()) {
-                    logger->error("no sub reactor available, dropping fd=" + std::to_string(clientFd));
-                    ::close(clientFd);
-                    break;
-                }
-
-                auto& target = subReactors[nextReactorIndex % subReactors.size()];
-                target->enqueueConnection(clientFd);
-                ++nextReactorIndex;
             }
         }
     }

@@ -18,6 +18,7 @@ public:
     size_t readableBytes() const;
     //读指针前面空出多少，可用于腾挪空间
     size_t prependableBytes() const;
+    size_t capacity() const { return buffer_.size(); }
     //数据读取接口
     //不移动指针，只是看看现在指针的位置
     const char* peek() const;

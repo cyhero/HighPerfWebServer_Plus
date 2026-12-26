@@ -28,13 +28,16 @@ public:
     HttpConnection& operator=(const HttpConnection&) = delete;
 
     int getFd() const;
-    void handleRead(Epoll& ep);
-    void handleWrite(Epoll& ep);
+    void handleRead(Epoll& ep, int64_t nowMs);
+    void handleWrite(Epoll& ep, int64_t nowMs);
     bool isClosed() const;
     bool isIdle(int64_t nowMs, int idleTimeoutMs) const;
     void closeForTimeout();
     int64_t lastActiveMs() const;
     void closeConnection();
+    void setNowMs(int64_t nowMs) { cachedNowMs_ = nowMs; }
+    void resetForNewFd(int fd, int64_t nowMs);
+    bool isPoolable() const { return inputBuffer_.capacity() <= 65536 && outputBuffer_.capacity() <= 65536; }
 
 private:
     enum class State {
@@ -81,6 +84,7 @@ private:
     bool headOnly_ = false;
     bool peerShutdown_ = false;     // 对端已关闭写端（读到 0）：把已收到的请求处理完、响应发完再关
     bool activeTracked_ = true;
+    bool writeEventArmed_ = false;
 
     // 上传
     int uploadFd_ = -1;
@@ -96,10 +100,23 @@ private:
     off_t fileOffset_ = 0;
     off_t fileEnd_ = 0;
 
-    ServerConfig config_;
+    // Zero-copy writev slices (used for cached static files & preformatted literals)
+    const char* zcHdrPtr_ = nullptr;
+    size_t zcHdrLen_ = 0;
+    const char* zcBodyPtr_ = nullptr;
+    size_t zcBodyLen_ = 0;
+    std::shared_ptr<const StaticFileCache::Entry> zcPin_;
+
+    const ServerConfig& config_;
     std::shared_ptr<ServerMetrics> metrics_;
     std::shared_ptr<ServerLogger> logger_;
     std::shared_ptr<StaticFileCache> fileCache_;
     std::shared_ptr<FileStore> fileStore_;
-    std::atomic<int64_t> lastActiveMs_;
+    int64_t cachedNowMs_ = 0;
+    int64_t lastActiveMs_;
+
+    friend class IdleTimerManager;
+    HttpConnection* timerPrev_ = nullptr;
+    HttpConnection* timerNext_ = nullptr;
+    bool inTimerList_ = false;
 };

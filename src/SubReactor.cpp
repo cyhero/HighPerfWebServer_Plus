@@ -8,6 +8,7 @@
 
 namespace {
 constexpr uint64_t kWakeSignal = 1;
+constexpr size_t kMaxConnPoolSize = 256;
 }
 
 SubReactor::SubReactor(size_t index,
@@ -25,12 +26,12 @@ SubReactor::SubReactor(size_t index,
       epoll_(),
       timerManager_(config_.idleTimeoutMs),
       wakeFd_(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)),
-      wakePending_(false),
-      running_(false) {
+      connections_(4096) {
     if (wakeFd_ == -1) {
         throw std::runtime_error("eventfd create error");
     }
     epoll_.addFd(wakeFd_, EPOLLIN | EPOLLET);
+    connPool_.reserve(256);
 }
 
 SubReactor::~SubReactor() {
@@ -39,6 +40,29 @@ SubReactor::~SubReactor() {
         close(wakeFd_);
         wakeFd_ = -1;
     }
+}
+
+bool SubReactor::enableReusePortAcceptor(const InetAddress& addr) {
+#ifdef SO_REUSEPORT
+    try {
+        auto sock = std::make_unique<Socket>();
+        sock->bind(addr, /*reusePort=*/true);
+        sock->listen();
+        sock->setNonBlocking();
+        const int fd = sock->getFd();
+        epoll_.addFd(fd, EPOLLIN | EPOLLET);
+        listenFd_ = fd;
+        listenSocket_ = std::move(sock);
+        return true;
+    } catch (...) {
+        listenFd_ = -1;
+        listenSocket_.reset();
+        return false;
+    }
+#else
+    (void)addr;
+    return false;
+#endif
 }
 
 void SubReactor::start() {
@@ -62,9 +86,67 @@ void SubReactor::enqueueConnection(int clientFd) {
         std::lock_guard<std::mutex> lock(pendingMutex_);
         shouldWake = pendingConnections_.empty();
         pendingConnections_.push(clientFd);
+        hasPending_.store(true, std::memory_order_release);
     }
-    if (shouldWake && !wakePending_.exchange(true)) {
+    if (shouldWake && !wakePending_.exchange(true, std::memory_order_acq_rel)) {
         wakeup();
+    }
+}
+
+void SubReactor::attachClientFd(int clientFd, int64_t nowMs) {
+    if (clientFd < 0) return;
+    if (static_cast<size_t>(clientFd) >= connections_.size()) {
+        connections_.resize(static_cast<size_t>(clientFd) + 1024);
+    }
+    if (connections_[clientFd]) {
+        timerManager_.remove(connections_[clientFd].get());
+        connections_[clientFd]->closeConnection();
+        recycleConnection(clientFd);
+    }
+
+    std::unique_ptr<HttpConnection> conn;
+    if (!connPool_.empty()) {
+        conn = std::move(connPool_.back());
+        connPool_.pop_back();
+        conn->resetForNewFd(clientFd, nowMs);
+    } else {
+        conn = std::make_unique<HttpConnection>(clientFd, config_, metrics_, logger_, fileCache_, fileStore_);
+        conn->setNowMs(nowMs);
+    }
+    HttpConnection* raw = conn.get();
+    epoll_.addFd(clientFd, EPOLLIN | EPOLLET | EPOLLRDHUP);
+    connections_[clientFd] = std::move(conn);
+    timerManager_.touch(raw);
+}
+
+void SubReactor::recycleConnection(int fd) {
+    auto conn = std::move(connections_[fd]);
+    if (conn && conn->isPoolable() && connPool_.size() < kMaxConnPoolSize) {
+        connPool_.push_back(std::move(conn));
+    }
+}
+
+void SubReactor::acceptLoop(int64_t nowMs) {
+    if (!listenSocket_) return;
+    while (true) {
+        InetAddress clientAddr;
+        const int clientFd = listenSocket_->acceptNonBlocking(clientAddr);
+        if (clientFd == -1) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            if (logger_) {
+                logger_->warn("accept failed: " + std::string(std::strerror(errno)));
+            }
+            break;
+        }
+        if (metrics_) {
+            metrics_->onAccept();
+        }
+        attachClientFd(clientFd, nowMs);
     }
 }
 
@@ -73,97 +155,119 @@ void SubReactor::run() {
         logger_->info("sub reactor #" + std::to_string(index_) + " started");
     }
 
-    while (running_.load()) {
-        processExpiredConnections();
+    int64_t nowMs = IdleTimerManager::nowMs();
+    while (running_.load(std::memory_order_relaxed)) {
+        processExpiredConnections(nowMs);
 
-        std::vector<epoll_event> activeEvents;
-        epoll_.poll(activeEvents, timerManager_.nextPollTimeoutMs());
-        for (const auto& event : activeEvents) {
+        const int nfds = epoll_.pollEvents(timerManager_.nextPollTimeoutMs(nowMs));
+        nowMs = IdleTimerManager::nowMs();
+        const epoll_event* events = epoll_.eventsData();
+
+        for (int i = 0; i < nfds; ++i) {
+            const auto& event = events[i];
             const int fd = event.data.fd;
+            if (fd == listenFd_) {
+                acceptLoop(nowMs);
+                continue;
+            }
             if (fd == wakeFd_) {
                 handleWakeup();
-                processPendingConnections();
+                if (hasPending_.load(std::memory_order_acquire)) {
+                    processPendingConnections(nowMs);
+                }
                 continue;
             }
 
-            auto it = connections_.find(fd);
-            if (it == connections_.end()) {
+            if (fd < 0 || static_cast<size_t>(fd) >= connections_.size() || !connections_[fd]) {
                 continue;
             }
 
-            auto& conn = it->second;
-            if (event.events & (EPOLLERR | EPOLLHUP)) {
+            HttpConnection* conn = connections_[fd].get();
+            if ((event.events & EPOLLERR) || ((event.events & EPOLLHUP) && !(event.events & EPOLLIN))) {
+                timerManager_.remove(conn);
                 epoll_.delFd(fd);
                 conn->closeConnection();
-                connections_.erase(it);
+                recycleConnection(fd);
                 continue;
             }
 
             if (event.events & (EPOLLIN | EPOLLRDHUP)) {
-                conn->handleRead(epoll_);
-            } else if (event.events & EPOLLOUT) {
-                conn->handleWrite(epoll_);
+                conn->handleRead(epoll_, nowMs);
+            }
+            if (!conn->isClosed() && (event.events & EPOLLOUT)) {
+                conn->handleWrite(epoll_, nowMs);
             }
 
             if (conn->isClosed()) {
-                // fd 已经在连接内部 close 掉了，内核会自动把它从 epoll 里移除。
-                // 这里不能再 delFd(fd)：close 之后这个 fd 号可能已经被主线程 accept 给了新连接（TSan 实测到的竞态）。
-                connections_.erase(fd);
+                timerManager_.remove(conn);
+                recycleConnection(fd);
                 continue;
             }
-            timerManager_.schedule(conn);
+            timerManager_.touch(conn);
         }
 
-        processPendingConnections();
+        if (hasPending_.load(std::memory_order_acquire)) {
+            processPendingConnections(nowMs);
+        }
     }
 
-    for (auto& entry : connections_) {
-        entry.second->closeConnection();
+    for (auto& conn : connections_) {
+        if (conn) {
+            timerManager_.remove(conn.get());
+            conn->closeConnection();
+            conn.reset();
+        }
     }
-    connections_.clear();
+    connPool_.clear();
+
+    {
+        std::lock_guard<std::mutex> lock(pendingMutex_);
+        while (!pendingConnections_.empty()) {
+            const int pendingFd = pendingConnections_.front();
+            pendingConnections_.pop();
+            ::close(pendingFd);
+            if (metrics_) {
+                metrics_->onClose();
+            }
+        }
+        hasPending_.store(false, std::memory_order_release);
+    }
 
     if (logger_) {
         logger_->info("sub reactor #" + std::to_string(index_) + " stopped");
     }
 }
 
-void SubReactor::processPendingConnections() {
+void SubReactor::processPendingConnections(int64_t nowMs) {
     std::queue<int> localQueue;
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
         std::swap(localQueue, pendingConnections_);
+        hasPending_.store(false, std::memory_order_release);
     }
 
     while (!localQueue.empty()) {
         const int clientFd = localQueue.front();
         localQueue.pop();
-
-        auto conn = std::make_shared<HttpConnection>(clientFd, config_, metrics_, logger_, fileCache_, fileStore_);
-        connections_[clientFd] = conn;
-        epoll_.addFd(clientFd, EPOLLIN | EPOLLET | EPOLLONESHOT | EPOLLRDHUP);
-        timerManager_.schedule(conn);
+        attachClientFd(clientFd, nowMs);
     }
 
-    wakePending_.store(false);
-    bool needsWake = false;
-    {
-        std::lock_guard<std::mutex> lock(pendingMutex_);
-        needsWake = !pendingConnections_.empty();
-    }
-    if (needsWake && !wakePending_.exchange(true)) {
+    wakePending_.store(false, std::memory_order_release);
+    if (hasPending_.load(std::memory_order_acquire) && !wakePending_.exchange(true, std::memory_order_acq_rel)) {
         wakeup();
     }
 }
 
-void SubReactor::processExpiredConnections() {
-    for (const auto& conn : timerManager_.collectExpired()) {
+void SubReactor::processExpiredConnections(int64_t nowMs) {
+    timerManager_.collectExpired(nowMs, expiredBuf_);
+    for (HttpConnection* conn : expiredBuf_) {
         const int fd = conn->getFd();
-        if (fd == -1) {
+        if (fd < 0 || static_cast<size_t>(fd) >= connections_.size()) {
             continue;
         }
         epoll_.delFd(fd);
         conn->closeForTimeout();
-        connections_.erase(fd);
+        recycleConnection(fd);
     }
 }
 
@@ -182,7 +286,7 @@ void SubReactor::handleWakeup() {
         }
         break;
     }
-    wakePending_.store(false);
+    wakePending_.store(false, std::memory_order_release);
 }
 
 void SubReactor::wakeup() {

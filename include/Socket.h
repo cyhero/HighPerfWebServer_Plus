@@ -16,11 +16,12 @@ public:
     Socket(Socket&& other) noexcept;
     Socket& operator=(Socket&& other) noexcept;
 
-    void bind(const InetAddress& addr);
+    void bind(const InetAddress& addr, bool reusePort = false);
     void listen();
     [[nodiscard]] int accept(InetAddress& clientAddr);
     [[nodiscard]] int acceptNonBlocking(InetAddress& clientAddr);
     void setNonBlocking();
     int getFd() const;
+    void reset(int fd);
     void close();
 };

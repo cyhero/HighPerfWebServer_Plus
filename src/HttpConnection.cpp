@@ -10,7 +10,9 @@
 #include <sstream>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
+#include <charconv>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 namespace {
@@ -96,11 +98,50 @@ HttpConnection::HttpConnection(int fd,
       logger_(std::move(logger)),
       fileCache_(std::move(fileCache)),
       fileStore_(std::move(fileStore)),
-      lastActiveMs_(nowMs()) {
-    socket_.setNonBlocking();
-    // 关掉 Nagle：响应头和 sendfile 的文件体是分两次发的，不关的话第二段要等对端的延迟 ACK（约 40ms）。
+      cachedNowMs_(nowMs()),
+      lastActiveMs_(cachedNowMs_) {
+    // accept4 already sets SOCK_NONBLOCK | SOCK_CLOEXEC; skip redundant fcntl syscalls.
     int one = 1;
     ::setsockopt(socket_.getFd(), IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+}
+
+void HttpConnection::resetForNewFd(int fd, int64_t nowMsVal) {
+    abortUpload();
+    if (fileFd_ != -1) {
+        ::close(fileFd_);
+        fileFd_ = -1;
+    }
+    socket_.reset(fd);
+    int one = 1;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    inputBuffer_.retrieveAll();
+    outputBuffer_.retrieveAll();
+    request_.init();
+    state_ = State::kReadHeader;
+    keepAlive_ = false;
+    headOnly_ = false;
+    peerShutdown_ = false;
+    activeTracked_ = true;
+    writeEventArmed_ = false;
+    uploadFd_ = -1;
+    uploadTmp_.clear();
+    uploadName_.clear();
+    bodyRemaining_ = 0;
+    uploadBytes_ = 0;
+    pendingStatus_ = 0;
+    pendingMessage_.clear();
+    fileOffset_ = 0;
+    fileEnd_ = 0;
+    zcHdrPtr_ = nullptr;
+    zcHdrLen_ = 0;
+    zcBodyPtr_ = nullptr;
+    zcBodyLen_ = 0;
+    zcPin_.reset();
+    cachedNowMs_ = nowMsVal;
+    lastActiveMs_ = nowMsVal;
+    timerPrev_ = nullptr;
+    timerNext_ = nullptr;
+    inTimerList_ = false;
 }
 
 HttpConnection::~HttpConnection() {
@@ -117,11 +158,11 @@ HttpConnection::~HttpConnection() {
 
 int HttpConnection::getFd() const { return socket_.getFd(); }
 bool HttpConnection::isClosed() const { return socket_.getFd() == -1; }
-int64_t HttpConnection::lastActiveMs() const { return lastActiveMs_.load(std::memory_order_relaxed); }
+int64_t HttpConnection::lastActiveMs() const { return lastActiveMs_; }
 
 bool HttpConnection::isIdle(int64_t nowMsValue, int idleTimeoutMs) const {
     return socket_.getFd() != -1 && idleTimeoutMs > 0 &&
-           (nowMsValue - lastActiveMs_.load(std::memory_order_relaxed)) >= idleTimeoutMs;
+           (nowMsValue - lastActiveMs_) >= idleTimeoutMs;
 }
 
 void HttpConnection::closeForTimeout() {
@@ -132,6 +173,11 @@ void HttpConnection::closeForTimeout() {
 
 void HttpConnection::closeConnection() {
     abortUpload();                                     // 上传到一半断开：删掉临时文件
+    zcHdrPtr_ = nullptr;
+    zcHdrLen_ = 0;
+    zcBodyPtr_ = nullptr;
+    zcBodyLen_ = 0;
+    zcPin_.reset();
     if (fileFd_ != -1) {
         ::close(fileFd_);
         fileFd_ = -1;
@@ -145,11 +191,12 @@ void HttpConnection::closeConnection() {
     }
 }
 
-void HttpConnection::touchActivity() { lastActiveMs_.store(nowMs(), std::memory_order_relaxed); }
+void HttpConnection::touchActivity() { lastActiveMs_ = cachedNowMs_ ? cachedNowMs_ : nowMs(); }
 
 // ======================= 读 =======================
 
-void HttpConnection::handleRead(Epoll& ep) {
+void HttpConnection::handleRead(Epoll& ep, int64_t nowMsVal) {
+    cachedNowMs_ = nowMsVal;
     int saveErrno = 0;
     while (true) {
         const ssize_t len = inputBuffer_.readFd(socket_.getFd(), &saveErrno);
@@ -174,14 +221,13 @@ void HttpConnection::handleRead(Epoll& ep) {
     process();
     if (isClosed()) return;
     if (state_ == State::kResponding) {
-        handleWrite(ep);
+        handleWrite(ep, nowMsVal);
         return;
     }
     if (peerShutdown_) {                   // 对端不会再发数据了，而请求还没收全：只能关
         closeConnection();
         return;
     }
-    ep.modFd(socket_.getFd(), EPOLLIN | EPOLLET | EPOLLONESHOT | EPOLLRDHUP);
 }
 
 void HttpConnection::process() {
@@ -261,6 +307,28 @@ void HttpConnection::route() {
     if (request_.contentLength() > 0) keepAlive_ = false;
 
     if (method == "GET" || method == "HEAD") {
+        if (path == "/healthz" && !headOnly_) {
+            static constexpr char kHealthzKA[] =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 3\r\n"
+                "Connection: keep-alive\r\nServer: HighPerfWebServer/3.0 LanShare\r\n\r\nok\n";
+            static constexpr char kHealthzClose[] =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 3\r\n"
+                "Connection: close\r\nServer: HighPerfWebServer/3.0 LanShare\r\n\r\nok\n";
+            if (keepAlive_) {
+                zcHdrPtr_ = kHealthzKA;
+                zcHdrLen_ = sizeof(kHealthzKA) - 1;
+            } else {
+                zcHdrPtr_ = kHealthzClose;
+                zcHdrLen_ = sizeof(kHealthzClose) - 1;
+            }
+            zcBodyPtr_ = nullptr;
+            zcBodyLen_ = 0;
+            state_ = State::kResponding;
+            touchActivity();
+            if (metrics_) metrics_->onResponse();
+            logAccess(200, 3);
+            return;
+        }
         if (path == "/healthz") { respond(200, "text/plain; charset=utf-8", "ok\n"); return; }
         if (path == "/metrics") { respondJson(200, metrics_ ? metrics_->toJson() : "{}"); return; }
         if (path == "/api/info") { serveInfo(); return; }
@@ -390,17 +458,36 @@ void HttpConnection::abortUpload() {
 // ======================= 下载 / 静态资源 =======================
 
 void HttpConnection::serveStatic(const std::string& rawPath) {
-    const std::string path = rawPath == "/" ? "/index.html" : rawPath;
-    const std::string mime = detectMimeType(path);
+    static const std::string kIndexPath = "/index.html";
+    const std::string& path = rawPath == "/" ? kIndexPath : rawPath;
     bool tooLarge = false;
-    auto entry = fileCache_ ? fileCache_->get(path, mime, &tooLarge) : nullptr;
+    std::shared_ptr<const StaticFileCache::Entry> pin;
+    // Empty content type: the cache derives the MIME type only when it actually loads the file,
+    // so L1/L2 hits skip detectMimeType's extension copy + lowercase allocation.
+    const StaticFileCache::Entry* entry =
+        fileCache_ ? fileCache_->getFast(path, std::string(), cachedNowMs_, pin, &tooLarge) : nullptr;
     if (entry) {
         if (request_.header("if-none-match") == entry->etag) {
             respond(304, "", "", "ETag: " + entry->etag + "\r\n");
             return;
         }
-        respond(200, entry->contentType, entry->content,
-                entry->headers);
+        // Zero-copy: send the cache entry's preformatted header and body with writev.
+        // pin keeps the entry alive across partial writes / EPOLLOUT.
+        const std::string& hdr = keepAlive_ ? entry->headerKeepAlive : entry->headerClose;
+        zcHdrPtr_ = hdr.data();
+        zcHdrLen_ = hdr.size();
+        if (!headOnly_ && !entry->content.empty()) {
+            zcBodyPtr_ = entry->content.data();
+            zcBodyLen_ = entry->content.size();
+        } else {
+            zcBodyPtr_ = nullptr;
+            zcBodyLen_ = 0;
+        }
+        zcPin_ = std::move(pin);
+        state_ = State::kResponding;
+        touchActivity();
+        if (metrics_) metrics_->onResponse();
+        logAccess(200, entry->content.size());
         return;
     }
     if (tooLarge) {                         // 大的静态文件：不进缓存，走 sendfile
@@ -408,7 +495,7 @@ void HttpConnection::serveStatic(const std::string& rawPath) {
         struct stat st {};
         if (::stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
             const int64_t ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL + st.st_mtim.tv_nsec;
-            serveFileRange(full, static_cast<uint64_t>(st.st_size), st.st_mtime, ns, mime, "");
+            serveFileRange(full, static_cast<uint64_t>(st.st_size), st.st_mtime, ns, detectMimeType(path), "");
             return;
         }
     }
@@ -501,11 +588,14 @@ void HttpConnection::serveList() {
 }
 
 void HttpConnection::serveInfo() {
-    std::ostringstream o;
-    o << "{\"app\":\"LanShare\",\"version\":\"3.0\",\"maxUploadBytes\":" << config_.maxUploadBytes
-      << ",\"needToken\":" << (config_.token.empty() ? "false" : "true")
-      << ",\"authorized\":" << (authorized() ? "true" : "false") << "}\n";
-    respondJson(200, o.str());
+    char buf[256];
+    const int n = std::snprintf(
+        buf, sizeof(buf),
+        "{\"app\":\"LanShare\",\"version\":\"3.0\",\"maxUploadBytes\":%llu,\"needToken\":%s,\"authorized\":%s}\n",
+        static_cast<unsigned long long>(config_.maxUploadBytes),
+        config_.token.empty() ? "false" : "true",
+        authorized() ? "true" : "false");
+    respondJson(200, std::string(buf, n > 0 ? static_cast<size_t>(n) : 0));
 }
 
 void HttpConnection::serveDelete(const std::string& rawName) {
@@ -526,14 +616,55 @@ std::string HttpConnection::statusLine(int code) const {
 
 void HttpConnection::respond(int code, const std::string& contentType, const std::string& body,
                              const std::string& extraHeaders) {
-    std::string h = statusLine(code);
-    if (!contentType.empty()) h += "Content-Type: " + contentType + "\r\n";
-    if (code != 304) h += "Content-Length: " + std::to_string(body.size()) + "\r\n";
-    h += extraHeaders;
-    h += std::string("Connection: ") + (keepAlive_ ? "keep-alive" : "close") + "\r\n";
-    h += "Server: HighPerfWebServer/3.0 LanShare\r\n\r\n";
-    outputBuffer_.append(h);                         // 头和体放进同一个 Buffer，一次 write 发出
-    if (!headOnly_ && code != 304 && !body.empty()) outputBuffer_.append(body);
+    char hbuf[512];
+    char* p = hbuf;
+    auto appendRaw = [&](const char* s, size_t n) {
+        if (static_cast<size_t>(p - hbuf) + n <= sizeof(hbuf)) {
+            std::memcpy(p, s, n);
+            p += n;
+        } else {
+            if (p != hbuf) {
+                outputBuffer_.append(hbuf, static_cast<size_t>(p - hbuf));
+                p = hbuf;
+            }
+            outputBuffer_.append(s, n);
+        }
+    };
+    appendRaw("HTTP/1.1 ", 9);
+    char numBuf[32];
+    auto rc = std::to_chars(numBuf, numBuf + sizeof(numBuf), code);
+    appendRaw(numBuf, static_cast<size_t>(rc.ptr - numBuf));
+    appendRaw(" ", 1);
+    const char* rsn = reason(code);
+    appendRaw(rsn, std::strlen(rsn));
+    appendRaw("\r\n", 2);
+    if (!contentType.empty()) {
+        appendRaw("Content-Type: ", 14);
+        appendRaw(contentType.data(), contentType.size());
+        appendRaw("\r\n", 2);
+    }
+    if (code != 304) {
+        appendRaw("Content-Length: ", 16);
+        auto lc = std::to_chars(numBuf, numBuf + sizeof(numBuf), body.size());
+        appendRaw(numBuf, static_cast<size_t>(lc.ptr - numBuf));
+        appendRaw("\r\n", 2);
+    }
+    if (!extraHeaders.empty()) {
+        appendRaw(extraHeaders.data(), extraHeaders.size());
+    }
+    if (keepAlive_) {
+        static constexpr char kTailKA[] = "Connection: keep-alive\r\nServer: HighPerfWebServer/3.0 LanShare\r\n\r\n";
+        appendRaw(kTailKA, sizeof(kTailKA) - 1);
+    } else {
+        static constexpr char kTailClose[] = "Connection: close\r\nServer: HighPerfWebServer/3.0 LanShare\r\n\r\n";
+        appendRaw(kTailClose, sizeof(kTailClose) - 1);
+    }
+    if (p != hbuf) {
+        outputBuffer_.append(hbuf, static_cast<size_t>(p - hbuf));
+    }
+    if (!headOnly_ && code != 304 && !body.empty()) {
+        outputBuffer_.append(body.data(), body.size());
+    }
     state_ = State::kResponding;
     touchActivity();
     if (metrics_) {
@@ -579,9 +710,66 @@ std::string HttpConnection::detectMimeType(const std::string& path) {
 
 // ======================= 写 =======================
 
-void HttpConnection::handleWrite(Epoll& ep) {
+void HttpConnection::handleWrite(Epoll& ep, int64_t nowMsVal) {
+    cachedNowMs_ = nowMsVal;
     int saveErrno = 0;
     while (true) {
+        while (zcHdrLen_ > 0 || zcBodyLen_ > 0) {
+            ssize_t len = 0;
+            if (zcHdrLen_ > 0 && zcBodyLen_ > 0) {
+                struct iovec iov[2];
+                iov[0].iov_base = const_cast<char*>(zcHdrPtr_);
+                iov[0].iov_len = zcHdrLen_;
+                iov[1].iov_base = const_cast<char*>(zcBodyPtr_);
+                iov[1].iov_len = zcBodyLen_;
+                len = ::writev(socket_.getFd(), iov, 2);
+            } else if (zcHdrLen_ > 0) {
+                len = ::write(socket_.getFd(), zcHdrPtr_, zcHdrLen_);
+            } else {
+                len = ::write(socket_.getFd(), zcBodyPtr_, zcBodyLen_);
+            }
+            if (len > 0) {
+                if (metrics_) metrics_->addBytesWritten(static_cast<size_t>(len));
+                touchActivity();
+                size_t rem = static_cast<size_t>(len);
+                if (zcHdrLen_ > 0) {
+                    const size_t take = std::min(rem, zcHdrLen_);
+                    zcHdrPtr_ += take;
+                    zcHdrLen_ -= take;
+                    rem -= take;
+                }
+                if (rem > 0 && zcBodyLen_ > 0) {
+                    const size_t take = std::min(rem, zcBodyLen_);
+                    zcBodyPtr_ += take;
+                    zcBodyLen_ -= take;
+                }
+                continue;
+            }
+            if (len < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                // Spill any unpinned zero-copy remainder into outputBuffer_ so slow clients are 100% UAF-free
+                if (!zcPin_) {
+                    if (zcHdrLen_ > 0) {
+                        outputBuffer_.append(zcHdrPtr_, zcHdrLen_);
+                        zcHdrPtr_ = nullptr;
+                        zcHdrLen_ = 0;
+                    }
+                    if (zcBodyLen_ > 0) {
+                        outputBuffer_.append(zcBodyPtr_, zcBodyLen_);
+                        zcBodyPtr_ = nullptr;
+                        zcBodyLen_ = 0;
+                    }
+                }
+                if (!writeEventArmed_) {
+                    ep.modFd(socket_.getFd(), EPOLLIN | EPOLLOUT | EPOLLET | EPOLLRDHUP);
+                    writeEventArmed_ = true;
+                }
+                return;
+            }
+            if (len < 0 && errno == EINTR) continue;
+            closeConnection();
+            return;
+        }
+        zcPin_.reset();
         while (outputBuffer_.readableBytes() > 0) {
             const ssize_t len = outputBuffer_.writeFd(socket_.getFd(), &saveErrno);
             if (len > 0) {
@@ -590,7 +778,10 @@ void HttpConnection::handleWrite(Epoll& ep) {
                 continue;
             }
             if (saveErrno == EAGAIN || saveErrno == EWOULDBLOCK) {
-                ep.modFd(socket_.getFd(), EPOLLIN | EPOLLOUT | EPOLLET | EPOLLONESHOT | EPOLLRDHUP);
+                if (!writeEventArmed_) {
+                    ep.modFd(socket_.getFd(), EPOLLIN | EPOLLOUT | EPOLLET | EPOLLRDHUP);
+                    writeEventArmed_ = true;
+                }
                 return;
             }
             if (saveErrno == EINTR) continue;
@@ -606,7 +797,10 @@ void HttpConnection::handleWrite(Epoll& ep) {
                 continue;
             }
             if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {   // 发送缓冲区满了：背压，等 EPOLLOUT
-                ep.modFd(socket_.getFd(), EPOLLIN | EPOLLOUT | EPOLLET | EPOLLONESHOT | EPOLLRDHUP);
+                if (!writeEventArmed_) {
+                    ep.modFd(socket_.getFd(), EPOLLIN | EPOLLOUT | EPOLLET | EPOLLRDHUP);
+                    writeEventArmed_ = true;
+                }
                 return;
             }
             if (sent < 0 && errno == EINTR) continue;
@@ -632,7 +826,10 @@ void HttpConnection::handleWrite(Epoll& ep) {
             closeConnection();
             return;
         }
-        ep.modFd(socket_.getFd(), EPOLLIN | EPOLLET | EPOLLONESHOT | EPOLLRDHUP);
+        if (writeEventArmed_) {
+            ep.modFd(socket_.getFd(), EPOLLIN | EPOLLET | EPOLLRDHUP);
+            writeEventArmed_ = false;
+        }
         return;
     }
 }
