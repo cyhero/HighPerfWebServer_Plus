@@ -14,6 +14,7 @@
 #include <queue>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 class SubReactor {
 public:
@@ -34,8 +35,8 @@ public:
 
 private:
     void run();
-    void processPendingConnections();
-    void processExpiredConnections();
+    void processPendingConnections(int64_t nowMs);
+    void processExpiredConnections(int64_t nowMs);
     void handleWakeup();
     void wakeup();
 
@@ -50,8 +51,10 @@ private:
     int wakeFd_;
     std::mutex pendingMutex_;
     std::queue<int> pendingConnections_;
-    std::atomic<bool> wakePending_;
-    std::unordered_map<int, std::shared_ptr<HttpConnection>> connections_;
-    std::atomic<bool> running_;
+    std::atomic<bool> hasPending_{false};
+    std::atomic<bool> wakePending_{false};
+    std::unordered_map<int, std::unique_ptr<HttpConnection>> connections_;
+    std::vector<HttpConnection*> expiredBuf_;
+    std::atomic<bool> running_{false};
     std::thread thread_;
 };

@@ -96,7 +96,8 @@ HttpConnection::HttpConnection(int fd,
       logger_(std::move(logger)),
       fileCache_(std::move(fileCache)),
       fileStore_(std::move(fileStore)),
-      lastActiveMs_(nowMs()) {
+      cachedNowMs_(nowMs()),
+      lastActiveMs_(cachedNowMs_) {
     socket_.setNonBlocking();
     // 关掉 Nagle：响应头和 sendfile 的文件体是分两次发的，不关的话第二段要等对端的延迟 ACK（约 40ms）。
     int one = 1;
@@ -117,11 +118,11 @@ HttpConnection::~HttpConnection() {
 
 int HttpConnection::getFd() const { return socket_.getFd(); }
 bool HttpConnection::isClosed() const { return socket_.getFd() == -1; }
-int64_t HttpConnection::lastActiveMs() const { return lastActiveMs_.load(std::memory_order_relaxed); }
+int64_t HttpConnection::lastActiveMs() const { return lastActiveMs_; }
 
 bool HttpConnection::isIdle(int64_t nowMsValue, int idleTimeoutMs) const {
     return socket_.getFd() != -1 && idleTimeoutMs > 0 &&
-           (nowMsValue - lastActiveMs_.load(std::memory_order_relaxed)) >= idleTimeoutMs;
+           (nowMsValue - lastActiveMs_) >= idleTimeoutMs;
 }
 
 void HttpConnection::closeForTimeout() {
@@ -145,11 +146,12 @@ void HttpConnection::closeConnection() {
     }
 }
 
-void HttpConnection::touchActivity() { lastActiveMs_.store(nowMs(), std::memory_order_relaxed); }
+void HttpConnection::touchActivity() { lastActiveMs_ = cachedNowMs_ ? cachedNowMs_ : nowMs(); }
 
 // ======================= 读 =======================
 
-void HttpConnection::handleRead(Epoll& ep) {
+void HttpConnection::handleRead(Epoll& ep, int64_t nowMsVal) {
+    cachedNowMs_ = nowMsVal;
     int saveErrno = 0;
     while (true) {
         const ssize_t len = inputBuffer_.readFd(socket_.getFd(), &saveErrno);
@@ -174,14 +176,13 @@ void HttpConnection::handleRead(Epoll& ep) {
     process();
     if (isClosed()) return;
     if (state_ == State::kResponding) {
-        handleWrite(ep);
+        handleWrite(ep, nowMsVal);
         return;
     }
     if (peerShutdown_) {                   // 对端不会再发数据了，而请求还没收全：只能关
         closeConnection();
         return;
     }
-    ep.modFd(socket_.getFd(), EPOLLIN | EPOLLET | EPOLLONESHOT | EPOLLRDHUP);
 }
 
 void HttpConnection::process() {
@@ -579,7 +580,8 @@ std::string HttpConnection::detectMimeType(const std::string& path) {
 
 // ======================= 写 =======================
 
-void HttpConnection::handleWrite(Epoll& ep) {
+void HttpConnection::handleWrite(Epoll& ep, int64_t nowMsVal) {
+    cachedNowMs_ = nowMsVal;
     int saveErrno = 0;
     while (true) {
         while (outputBuffer_.readableBytes() > 0) {
@@ -590,7 +592,10 @@ void HttpConnection::handleWrite(Epoll& ep) {
                 continue;
             }
             if (saveErrno == EAGAIN || saveErrno == EWOULDBLOCK) {
-                ep.modFd(socket_.getFd(), EPOLLIN | EPOLLOUT | EPOLLET | EPOLLONESHOT | EPOLLRDHUP);
+                if (!writeEventArmed_) {
+                    ep.modFd(socket_.getFd(), EPOLLIN | EPOLLOUT | EPOLLET | EPOLLRDHUP);
+                    writeEventArmed_ = true;
+                }
                 return;
             }
             if (saveErrno == EINTR) continue;
@@ -606,7 +611,10 @@ void HttpConnection::handleWrite(Epoll& ep) {
                 continue;
             }
             if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {   // 发送缓冲区满了：背压，等 EPOLLOUT
-                ep.modFd(socket_.getFd(), EPOLLIN | EPOLLOUT | EPOLLET | EPOLLONESHOT | EPOLLRDHUP);
+                if (!writeEventArmed_) {
+                    ep.modFd(socket_.getFd(), EPOLLIN | EPOLLOUT | EPOLLET | EPOLLRDHUP);
+                    writeEventArmed_ = true;
+                }
                 return;
             }
             if (sent < 0 && errno == EINTR) continue;
@@ -632,7 +640,10 @@ void HttpConnection::handleWrite(Epoll& ep) {
             closeConnection();
             return;
         }
-        ep.modFd(socket_.getFd(), EPOLLIN | EPOLLET | EPOLLONESHOT | EPOLLRDHUP);
+        if (writeEventArmed_) {
+            ep.modFd(socket_.getFd(), EPOLLIN | EPOLLET | EPOLLRDHUP);
+            writeEventArmed_ = false;
+        }
         return;
     }
 }

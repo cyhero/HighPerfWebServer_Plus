@@ -1,4 +1,5 @@
 #include "IdleTimerManager.h"
+#include "HttpConnection.h"
 
 #include <algorithm>
 #include <chrono>
@@ -6,65 +7,85 @@
 IdleTimerManager::IdleTimerManager(int idleTimeoutMs)
     : idleTimeoutMs_(idleTimeoutMs) {}
 
-void IdleTimerManager::schedule(const std::shared_ptr<HttpConnection>& connection) {
-    if (!connection || idleTimeoutMs_ <= 0 || connection->isClosed()) {
+void IdleTimerManager::unlink(HttpConnection* conn) {
+    if (!conn || !conn->inTimerList_) {
         return;
     }
-    const int64_t activityAtMs = connection->lastActiveMs();
-    std::lock_guard<std::mutex> lock(mutex_);
-    heap_.push(TimerNode{
-        activityAtMs + idleTimeoutMs_,
-        connection->getFd(),
-        activityAtMs,
-        connection
-    });
+    HttpConnection* prev = conn->timerPrev_;
+    HttpConnection* next = conn->timerNext_;
+    if (prev) {
+        prev->timerNext_ = next;
+    } else {
+        head_ = next;
+    }
+    if (next) {
+        next->timerPrev_ = prev;
+    } else {
+        tail_ = prev;
+    }
+    conn->timerPrev_ = nullptr;
+    conn->timerNext_ = nullptr;
+    conn->inTimerList_ = false;
 }
 
-int IdleTimerManager::nextPollTimeoutMs() const {
-    if (idleTimeoutMs_ <= 0) {
+void IdleTimerManager::pushBack(HttpConnection* conn) {
+    conn->timerPrev_ = tail_;
+    conn->timerNext_ = nullptr;
+    if (tail_) {
+        tail_->timerNext_ = conn;
+    } else {
+        head_ = conn;
+    }
+    tail_ = conn;
+    conn->inTimerList_ = true;
+}
+
+void IdleTimerManager::touch(HttpConnection* conn) {
+    if (!conn || idleTimeoutMs_ <= 0 || conn->isClosed()) {
+        return;
+    }
+    if (conn == tail_ && conn->inTimerList_) {
+        return;
+    }
+    if (conn->inTimerList_) {
+        unlink(conn);
+    }
+    pushBack(conn);
+}
+
+void IdleTimerManager::remove(HttpConnection* conn) {
+    unlink(conn);
+}
+
+int IdleTimerManager::nextPollTimeoutMs(int64_t now) const {
+    if (idleTimeoutMs_ <= 0 || !head_) {
         return 100;
     }
-
-    std::lock_guard<std::mutex> lock(mutex_);
-    const int64_t now = nowMs();
-    while (!heap_.empty()) {
-        const auto& top = heap_.top();
-        auto connection = top.connection.lock();
-        if (!connection || connection->isClosed() || connection->lastActiveMs() != top.activityAtMs) {
-            heap_.pop();
-            continue;
-        }
-        const int64_t waitMs = top.expireAtMs - now;
-        if (waitMs <= 0) {
-            return 0;
-        }
-        return static_cast<int>(std::min<int64_t>(waitMs, 100));
+    const int64_t expireAt = head_->lastActiveMs() + idleTimeoutMs_;
+    const int64_t waitMs = expireAt - now;
+    if (waitMs <= 0) {
+        return 0;
     }
-    return 100;
+    return static_cast<int>(std::min<int64_t>(waitMs, 100));
 }
 
-std::vector<std::shared_ptr<HttpConnection>> IdleTimerManager::collectExpired() const {
-    std::vector<std::shared_ptr<HttpConnection>> expired;
+void IdleTimerManager::collectExpired(int64_t now, std::vector<HttpConnection*>& out) {
+    out.clear();
     if (idleTimeoutMs_ <= 0) {
-        return expired;
+        return;
     }
-
-    std::lock_guard<std::mutex> lock(mutex_);
-    const int64_t now = nowMs();
-    while (!heap_.empty()) {
-        const auto& top = heap_.top();
-        auto connection = top.connection.lock();
-        if (!connection || connection->isClosed() || connection->lastActiveMs() != top.activityAtMs) {
-            heap_.pop();
+    while (head_) {
+        HttpConnection* conn = head_;
+        if (conn->isClosed()) {
+            unlink(conn);
             continue;
         }
-        if (top.expireAtMs > now) {
+        if ((now - conn->lastActiveMs()) < idleTimeoutMs_) {
             break;
         }
-        expired.push_back(connection);
-        heap_.pop();
+        unlink(conn);
+        out.push_back(conn);
     }
-    return expired;
 }
 
 int64_t IdleTimerManager::nowMs() {
