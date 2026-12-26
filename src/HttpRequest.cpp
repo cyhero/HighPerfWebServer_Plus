@@ -5,14 +5,48 @@
 #include <cctype>
 #include <cstring>
 
+namespace {
+
+inline bool iequalsAscii(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const unsigned char ca = static_cast<unsigned char>(a[i]);
+        const unsigned char cb = static_cast<unsigned char>(b[i]);
+        if (ca == cb) continue;
+        if (std::tolower(ca) != std::tolower(cb)) return false;
+    }
+    return true;
+}
+
+inline bool icontainsAscii(std::string_view hay, std::string_view needle) {
+    if (needle.empty()) return true;
+    if (hay.size() < needle.size()) return false;
+    for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+        if (iequalsAscii(hay.substr(i, needle.size()), needle)) return true;
+    }
+    return false;
+}
+
+inline std::string_view trimOws(std::string_view sv) {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
+    return sv;
+}
+
+}  // namespace
+
 void HttpRequest::init() {
     headerDone_ = false;
+    isHttp11_ = false;
+    isChunked_ = false;
+    isKeepAlive_ = false;
+    hasConnectionHeader_ = false;
     method_.clear();
     target_.clear();
     path_.clear();
     version_.clear();
     headers_.clear();
-    query_.clear();
+    if (!query_.empty()) query_.clear();
     contentLength_ = 0;
     contentLengthValid_ = true;
 }
@@ -20,82 +54,146 @@ void HttpRequest::init() {
 HttpRequest::ParseResult HttpRequest::parse(Buffer& buff, size_t maxHeaderBytes) {
     if (headerDone_) return ParseResult::kOk;
     const char* begin = buff.peek();
-    const char* end = begin + buff.readableBytes();
-    static const char kEnd[] = "\r\n\r\n";
-    const char* headerEnd = std::search(begin, end, kEnd, kEnd + 4);
-    if (headerEnd == end) {
-        // 还没收全：如果已经超过上限，就不用再等了（防止慢速发送超大请求头把内存吃光）
-        return buff.readableBytes() > maxHeaderBytes ? ParseResult::kTooLarge : ParseResult::kNeedMore;
+    const size_t readable = buff.readableBytes();
+    if (readable < 4) {
+        return readable > maxHeaderBytes ? ParseResult::kTooLarge : ParseResult::kNeedMore;
     }
-    if (static_cast<size_t>(headerEnd - begin) + 4 > maxHeaderBytes) {
+    const char* headerEnd = static_cast<const char*>(::memmem(begin, readable, "\r\n\r\n", 4));
+    if (!headerEnd) {
+        return readable > maxHeaderBytes ? ParseResult::kTooLarge : ParseResult::kNeedMore;
+    }
+    const size_t headerTotalLen = static_cast<size_t>(headerEnd - begin) + 4;
+    if (headerTotalLen > maxHeaderBytes) {
         return ParseResult::kTooLarge;
     }
-    // 允许请求之间夹杂空行（RFC 7230 3.5：服务器应忽略请求行之前的空行）
-    while (begin + 1 < headerEnd && begin[0] == '\r' && begin[1] == '\n') begin += 2;
 
-    const std::string block(begin, headerEnd);
-    buff.retrieveUntil(headerEnd + 4);
+    // RFC 7230 3.5: ignore leading empty lines before request line
+    const char* cur = begin;
+    while (cur + 1 < headerEnd && cur[0] == '\r' && cur[1] == '\n') cur += 2;
 
-    size_t pos = 0;
     bool first = true;
-    while (pos <= block.size()) {
-        size_t eol = block.find("\r\n", pos);
-        if (eol == std::string::npos) eol = block.size();
-        const std::string line = block.substr(pos, eol - pos);
+    while (cur <= headerEnd) {
+        const char* eol = static_cast<const char*>(::memmem(cur, static_cast<size_t>(headerEnd - cur), "\r\n", 2));
+        const char* lineEnd = eol ? eol : headerEnd;
+        const std::string_view line(cur, static_cast<size_t>(lineEnd - cur));
         if (first) {
-            if (!parseRequestLine_(line)) return ParseResult::kBad;
+            if (!parseRequestLine_(line)) {
+                buff.retrieve(headerTotalLen);
+                return ParseResult::kBad;
+            }
             first = false;
         } else if (!line.empty()) {
-            if (!parseHeaderLine_(line)) return ParseResult::kBad;
+            if (!parseHeaderLine_(line)) {
+                buff.retrieve(headerTotalLen);
+                return ParseResult::kBad;
+            }
         }
-        pos = eol + 2;
+        if (!eol) break;
+        cur = eol + 2;
     }
+
+    buff.retrieve(headerTotalLen);
     if (first) return ParseResult::kBad;
 
-    auto it = headers_.find("content-length");
-    if (it != headers_.end()) {
-        const std::string& v = it->second;
-        contentLengthValid_ = !v.empty() && v.size() <= 19 &&
-                              std::all_of(v.begin(), v.end(), [](unsigned char c) { return std::isdigit(c); });
-        contentLength_ = contentLengthValid_ ? std::stoull(v) : 0;
+    if (!hasConnectionHeader_) {
+        isKeepAlive_ = isHttp11_;
     }
+
     headerDone_ = true;
     return ParseResult::kOk;
 }
 
-bool HttpRequest::parseRequestLine_(const std::string& line) {
+bool HttpRequest::parseRequestLine_(std::string_view line) {
     const size_t sp1 = line.find(' ');
-    if (sp1 == std::string::npos || sp1 == 0) return false;
+    if (sp1 == std::string_view::npos || sp1 == 0) return false;
     const size_t sp2 = line.find(' ', sp1 + 1);
-    if (sp2 == std::string::npos || sp2 == sp1 + 1) return false;
-    method_ = line.substr(0, sp1);
-    target_ = line.substr(sp1 + 1, sp2 - sp1 - 1);
-    version_ = line.substr(sp2 + 1);
-    if (version_ != "HTTP/1.1" && version_ != "HTTP/1.0") return false;
-    if (target_.empty() || target_[0] != '/') return false;
+    if (sp2 == std::string_view::npos || sp2 == sp1 + 1) return false;
 
-    std::string rawPath = target_;
-    const size_t hash = rawPath.find('#');
-    if (hash != std::string::npos) rawPath.resize(hash);
-    const size_t q = rawPath.find('?');
-    if (q != std::string::npos) {
-        query_ = http::parseQuery(rawPath.substr(q + 1));
-        rawPath.resize(q);
+    const std::string_view ver = line.substr(sp2 + 1);
+    if (ver == "HTTP/1.1") {
+        isHttp11_ = true;
+    } else if (ver == "HTTP/1.0") {
+        isHttp11_ = false;
+    } else {
+        return false;
     }
-    path_ = http::urlDecode(rawPath);
-    if (path_.find('\0') != std::string::npos) return false;   // %00 截断攻击
+
+    const std::string_view tgt = line.substr(sp1 + 1, sp2 - sp1 - 1);
+    if (tgt.empty() || tgt[0] != '/') return false;
+
+    method_.assign(line.data(), sp1);
+    target_.assign(tgt.data(), tgt.size());
+    version_.assign(ver.data(), ver.size());
+
+    std::string_view rawPath = tgt;
+    const size_t hash = rawPath.find('#');
+    if (hash != std::string_view::npos) rawPath = rawPath.substr(0, hash);
+    const size_t q = rawPath.find('?');
+    if (q != std::string_view::npos) {
+        query_ = http::parseQuery(std::string(rawPath.substr(q + 1)));
+        rawPath = rawPath.substr(0, q);
+    }
+
+    if (rawPath.find('%') == std::string_view::npos) {
+        path_.assign(rawPath.data(), rawPath.size());
+    } else {
+        path_ = http::urlDecode(std::string(rawPath));
+    }
+    if (path_.find('\0') != std::string::npos) return false;
     return true;
 }
 
-bool HttpRequest::parseHeaderLine_(const std::string& line) {
+bool HttpRequest::parseHeaderLine_(std::string_view line) {
     const size_t colon = line.find(':');
-    if (colon == std::string::npos || colon == 0) return false;
-    std::string key = http::toLower(line.substr(0, colon));
-    size_t vs = colon + 1;
-    while (vs < line.size() && (line[vs] == ' ' || line[vs] == '\t')) ++vs;
-    size_t ve = line.size();
-    while (ve > vs && (line[ve - 1] == ' ' || line[ve - 1] == '\t')) --ve;
-    headers_[key] = line.substr(vs, ve - vs);
+    if (colon == std::string_view::npos || colon == 0) return false;
+    const std::string_view rawKey = line.substr(0, colon);
+    const std::string_view val = trimOws(line.substr(colon + 1));
+
+    // Fast-path hot headers without lowercasing copies first
+    if (iequalsAscii(rawKey, "connection")) {
+        hasConnectionHeader_ = true;
+        if (iequalsAscii(val, "close")) {
+            isKeepAlive_ = false;
+        } else if (iequalsAscii(val, "keep-alive")) {
+            isKeepAlive_ = true;
+        } else {
+            isKeepAlive_ = isHttp11_ && !icontainsAscii(val, "close");
+        }
+    } else if (iequalsAscii(rawKey, "content-length")) {
+        if (val.empty() || val.size() > 19) {
+            contentLengthValid_ = false;
+            contentLength_ = 0;
+        } else {
+            uint64_t parsed = 0;
+            bool ok = true;
+            for (char c : val) {
+                if (c < '0' || c > '9') { ok = false; break; }
+                parsed = parsed * 10 + static_cast<uint64_t>(c - '0');
+            }
+            contentLengthValid_ = ok;
+            contentLength_ = ok ? parsed : 0;
+        }
+    } else if (iequalsAscii(rawKey, "transfer-encoding")) {
+        if (icontainsAscii(val, "chunked")) {
+            isChunked_ = true;
+        }
+    }
+
+    // Store lowercased key for general header() / hasHeader() lookups (only non-Host or all)
+    // Skip storing "host" and "user-agent" and "accept" only? No, keep full API fidelity by storing all,
+    // reusing vector capacity across requests.
+    std::string key;
+    key.resize(rawKey.size());
+    for (size_t i = 0; i < rawKey.size(); ++i) {
+        key[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(rawKey[i])));
+    }
+    for (auto& kv : headers_) {
+        if (kv.first == key) {
+            kv.second.assign(val.data(), val.size());
+            return true;
+        }
+    }
+    headers_.emplace_back(std::move(key), std::string(val));
     return true;
 }
 
@@ -105,16 +203,15 @@ std::string HttpRequest::query(const std::string& key) const {
 }
 
 std::string HttpRequest::header(const std::string& lowerKey) const {
-    auto it = headers_.find(lowerKey);
-    return it == headers_.end() ? std::string() : it->second;
+    for (const auto& kv : headers_) {
+        if (kv.first == lowerKey) return kv.second;
+    }
+    return std::string();
 }
 
-bool HttpRequest::isChunked() const {
-    return http::toLower(header("transfer-encoding")).find("chunked") != std::string::npos;
-}
-
-bool HttpRequest::isKeepAlive() const {
-    const std::string conn = http::toLower(header("connection"));
-    if (version_ == "HTTP/1.1") return conn.find("close") == std::string::npos;     // 1.1 默认长连接
-    return conn.find("keep-alive") != std::string::npos;                              // 1.0 默认短连接
+bool HttpRequest::hasHeader(const std::string& lowerKey) const {
+    for (const auto& kv : headers_) {
+        if (kv.first == lowerKey) return true;
+    }
+    return false;
 }

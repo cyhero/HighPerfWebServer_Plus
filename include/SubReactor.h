@@ -13,7 +13,6 @@
 #include <mutex>
 #include <queue>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
 class SubReactor {
@@ -53,7 +52,7 @@ private:
     std::queue<int> pendingConnections_;
     std::atomic<bool> hasPending_{false};
     std::atomic<bool> wakePending_{false};
-    std::unordered_map<int, std::unique_ptr<HttpConnection>> connections_;
+    std::vector<std::unique_ptr<HttpConnection>> connections_;
     std::vector<HttpConnection*> expiredBuf_;
     std::atomic<bool> running_{false};
     std::thread thread_;

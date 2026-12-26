@@ -24,7 +24,8 @@ SubReactor::SubReactor(size_t index,
       fileStore_(std::move(fileStore)),
       epoll_(),
       timerManager_(config_.idleTimeoutMs),
-      wakeFd_(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) {
+      wakeFd_(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)),
+      connections_(4096) {
     if (wakeFd_ == -1) {
         throw std::runtime_error("eventfd create error");
     }
@@ -91,17 +92,16 @@ void SubReactor::run() {
                 continue;
             }
 
-            auto it = connections_.find(fd);
-            if (it == connections_.end()) {
+            if (fd < 0 || static_cast<size_t>(fd) >= connections_.size() || !connections_[fd]) {
                 continue;
             }
 
-            HttpConnection* conn = it->second.get();
+            HttpConnection* conn = connections_[fd].get();
             if ((event.events & EPOLLERR) || ((event.events & EPOLLHUP) && !(event.events & EPOLLIN))) {
                 timerManager_.remove(conn);
                 epoll_.delFd(fd);
                 conn->closeConnection();
-                connections_.erase(it);
+                connections_[fd].reset();
                 continue;
             }
 
@@ -114,7 +114,7 @@ void SubReactor::run() {
 
             if (conn->isClosed()) {
                 timerManager_.remove(conn);
-                connections_.erase(it);
+                connections_[fd].reset();
                 continue;
             }
             timerManager_.touch(conn);
@@ -125,11 +125,13 @@ void SubReactor::run() {
         }
     }
 
-    for (auto& entry : connections_) {
-        timerManager_.remove(entry.second.get());
-        entry.second->closeConnection();
+    for (auto& conn : connections_) {
+        if (conn) {
+            timerManager_.remove(conn.get());
+            conn->closeConnection();
+            conn.reset();
+        }
     }
-    connections_.clear();
 
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
@@ -161,6 +163,16 @@ void SubReactor::processPendingConnections(int64_t nowMs) {
         const int clientFd = localQueue.front();
         localQueue.pop();
 
+        if (clientFd < 0) continue;
+        if (static_cast<size_t>(clientFd) >= connections_.size()) {
+            connections_.resize(static_cast<size_t>(clientFd) + 1024);
+        }
+        if (connections_[clientFd]) {
+            timerManager_.remove(connections_[clientFd].get());
+            connections_[clientFd]->closeConnection();
+            connections_[clientFd].reset();
+        }
+
         auto conn = std::make_unique<HttpConnection>(clientFd, config_, metrics_, logger_, fileCache_, fileStore_);
         conn->setNowMs(nowMs);
         HttpConnection* raw = conn.get();
@@ -179,12 +191,12 @@ void SubReactor::processExpiredConnections(int64_t nowMs) {
     timerManager_.collectExpired(nowMs, expiredBuf_);
     for (HttpConnection* conn : expiredBuf_) {
         const int fd = conn->getFd();
-        if (fd == -1) {
+        if (fd < 0 || static_cast<size_t>(fd) >= connections_.size()) {
             continue;
         }
         epoll_.delFd(fd);
         conn->closeForTimeout();
-        connections_.erase(fd);
+        connections_[fd].reset();
     }
 }
 
